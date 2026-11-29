@@ -81,8 +81,10 @@ jobs:
           }
 
           base_sha="$(git rev-parse HEAD)"
-          printf 'base_sha=%s\n' "$base_sha" >> "$GITHUB_OUTPUT"
-          printf 'should_build=false\n' >> "$GITHUB_OUTPUT"
+          {
+            printf 'base_sha=%s\n' "$base_sha"
+            printf 'should_build=false\n'
+          } >> "$GITHUB_OUTPUT"
 
           if [[ -n "$EXPLICIT_REF" ]]; then
             upstream_label="$EXPLICIT_REF"
@@ -202,13 +204,17 @@ jobs:
             is_prerelease='true'
           fi
 
-          printf 'app_version=%s\n' "$app_version" >> "$GITHUB_OUTPUT"
-          printf 'core_version=%s\n' "$core_version" >> "$GITHUB_OUTPUT"
-          printf 'release_tag=%s\n' "$release_tag" >> "$GITHUB_OUTPUT"
-          printf 'is_prerelease=%s\n' "$is_prerelease" >> "$GITHUB_OUTPUT"
-          printf 'should_build=true\n' >> "$GITHUB_OUTPUT"
-          printf 'outcome=ready\n' >> "$GITHUB_OUTPUT"
-          write_multiline_output details "Candidate ${candidate_sha:0:8} ready for 4-platform builds."
+          {
+            printf 'app_version=%s\n' "$app_version"
+            printf 'core_version=%s\n' "$core_version"
+            printf 'release_tag=%s\n' "$release_tag"
+            printf 'is_prerelease=%s\n' "$is_prerelease"
+            printf 'should_build=true\n'
+            printf 'outcome=ready\n'
+            printf 'details<<__SYNC_EOF__\n'
+            printf 'Candidate %s ready for 4-platform builds.\n' "${candidate_sha:0:8}"
+            printf '__SYNC_EOF__\n'
+          } >> "$GITHUB_OUTPUT"
 
   macos-arm64:
     needs: prepare
