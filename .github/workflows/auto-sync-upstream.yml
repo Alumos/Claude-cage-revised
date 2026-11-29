@@ -1,0 +1,506 @@
+name: Auto-sync upstream and build release
+on:
+  schedule:
+    - cron: '17 */6 * * *'
+  workflow_dispatch:
+    inputs:
+      sync_mode:
+        description: What upstream target to track
+        type: choice
+        options:
+          - latest_release
+          - upstream_main
+        default: latest_release
+      target_ref:
+        description: Optional explicit upstream tag, branch, or commit SHA (overrides sync_mode)
+        type: string
+        required: false
+        default: ''
+      publish_release:
+        description: Publish a GitHub Release after all 4 platforms succeed
+        type: boolean
+        default: true
+      dry_run:
+        description: Verify mergeability and fork guardrails without pushing or building
+        type: boolean
+        default: false
+
+permissions:
+  contents: write
+  issues: write
+  actions: read
+
+concurrency:
+  group: auto-sync-upstream
+  cancel-in-progress: false
+
+jobs:
+  prepare:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    outputs:
+      outcome: ${{ steps.sync.outputs.outcome }}
+      should_build: ${{ steps.sync.outputs.should_build }}
+      base_sha: ${{ steps.sync.outputs.base_sha }}
+      candidate_sha: ${{ steps.sync.outputs.candidate_sha }}
+      upstream_label: ${{ steps.sync.outputs.upstream_label }}
+      upstream_sha: ${{ steps.sync.outputs.upstream_sha }}
+      app_version: ${{ steps.sync.outputs.app_version }}
+      core_version: ${{ steps.sync.outputs.core_version }}
+      release_tag: ${{ steps.sync.outputs.release_tag }}
+      is_prerelease: ${{ steps.sync.outputs.is_prerelease }}
+      details: ${{ steps.sync.outputs.details }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: main
+          fetch-depth: 0
+          token: ${{ secrets.UPSTREAM_SYNC_PAT || github.token }}
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+      - name: Check upstream, merge safely, and verify fork guardrails
+        id: sync
+        env:
+          GH_TOKEN: ${{ github.token }}
+          SYNC_PAT: ${{ secrets.UPSTREAM_SYNC_PAT }}
+          REPO: ${{ github.repository }}
+          SYNC_MODE: ${{ inputs.sync_mode || 'latest_release' }}
+          EXPLICIT_REF: ${{ inputs.target_ref }}
+          DRY_RUN: ${{ inputs.dry_run == true && 'true' || 'false' }}
+        run: |
+          set -euo pipefail
+          write_multiline_output() {
+            local key="$1"
+            local val="$2"
+            {
+              printf '%s<<__SYNC_EOF__\n' "$key"
+              printf '%s\n' "$val"
+              printf '__SYNC_EOF__\n'
+            } >> "$GITHUB_OUTPUT"
+          }
+
+          base_sha="$(git rev-parse HEAD)"
+          printf 'base_sha=%s\n' "$base_sha" >> "$GITHUB_OUTPUT"
+          printf 'should_build=false\n' >> "$GITHUB_OUTPUT"
+
+          if [[ -n "$EXPLICIT_REF" ]]; then
+            upstream_label="$EXPLICIT_REF"
+          elif [[ "$SYNC_MODE" == 'upstream_main' ]]; then
+            upstream_label='main'
+          else
+            releases_json="$RUNNER_TEMP/upstream-releases.json"
+            curl -fsSL \
+              -H 'Accept: application/vnd.github+json' \
+              -H "Authorization: Bearer ${GH_TOKEN}" \
+              'https://api.github.com/repos/Lee-xeo/Claude-Cage/releases?per_page=30' \
+              -o "$releases_json"
+            upstream_label="$(node --input-type=module - "$releases_json" <<'EOF'
+          import { readFileSync } from "node:fs";
+          const releases = JSON.parse(readFileSync(process.argv[2], "utf8"));
+          const semverRe = /^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$/;
+          const cmp = (a, b) => {
+            const pa = a.slice(1).split(".").map(Number);
+            const pb = b.slice(1).split(".").map(Number);
+            for (let i = 0; i < 3; i++) {
+              if (pa[i] !== pb[i]) return pa[i] - pb[i];
+            }
+            return 0;
+          };
+          const tags = releases
+            .filter((r) => !r.draft && !r.prerelease && semverRe.test(r.tag_name))
+            .map((r) => r.tag_name)
+            .sort(cmp);
+          if (tags.length === 0) {
+            process.exit(2);
+          }
+          console.log(tags[tags.length - 1]);
+          EOF
+          )" || {
+              echo 'Could not resolve latest stable upstream release tag.' >&2
+              exit 1
+            }
+          fi
+          printf 'upstream_label=%s\n' "$upstream_label" >> "$GITHUB_OUTPUT"
+
+          if ! git remote get-url upstream >/dev/null 2>&1; then
+            git remote add upstream https://github.com/Lee-xeo/Claude-Cage.git
+          fi
+          git fetch --no-tags upstream "$upstream_label"
+          upstream_sha="$(git rev-parse FETCH_HEAD)"
+          printf 'upstream_sha=%s\n' "$upstream_sha" >> "$GITHUB_OUTPUT"
+
+          if git merge-base --is-ancestor "$upstream_sha" HEAD; then
+            echo "Already up to date with upstream ${upstream_label} (${upstream_sha:0:8})."
+            printf 'outcome=up_to_date\n' >> "$GITHUB_OUTPUT"
+            write_multiline_output details "Already contains upstream ${upstream_label} (${upstream_sha:0:8})."
+            exit 0
+          fi
+
+          git config user.name 'github-actions[bot]'
+          git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
+
+          if ! git merge --no-commit --no-ff "$upstream_sha"; then
+            unmerged="$(git diff --name-only --diff-filter=U)"
+            non_locales="$(printf '%s\n' "$unmerged" | grep -v -E '^ui/src/locales/[^/]+\.json$' || true)"
+            if [[ -n "$non_locales" ]]; then
+              git merge --abort || true
+              printf 'outcome=conflict\n' >> "$GITHUB_OUTPUT"
+              write_multiline_output details "$unmerged"
+              exit 0
+            fi
+            if ! node scripts/merge-locales.mjs; then
+              git merge --abort || true
+              printf 'outcome=conflict\n' >> "$GITHUB_OUTPUT"
+              write_multiline_output details "Locale 3-way merge failed on:\n${unmerged}"
+              exit 0
+            fi
+          fi
+
+          git commit --no-edit -m "chore(sync): merge upstream ${upstream_label} (${upstream_sha:0:8}) [skip ci]"
+          candidate_sha="$(git rev-parse HEAD)"
+          printf 'candidate_sha=%s\n' "$candidate_sha" >> "$GITHUB_OUTPUT"
+
+          guardrail_log="$RUNNER_TEMP/guardrail.log"
+          if ! {
+            node scripts/check-repository-files.mjs
+            node scripts/check-script-syntax.mjs
+            node scripts/check-version.mjs
+            node scripts/check-fork-customizations.mjs
+            node --test scripts/build-meowx-core.test.mjs scripts/merge-locales.test.mjs scripts/check-fork-customizations.test.mjs ui/src/interface-language.test.mjs ui/src/debian-mirrors.test.mjs
+          } >"$guardrail_log" 2>&1; then
+            cat "$guardrail_log" >&2 || true
+            printf 'outcome=guardrail_failed\n' >> "$GITHUB_OUTPUT"
+            write_multiline_output details "$(tail -n 60 "$guardrail_log")"
+            exit 0
+          fi
+
+          if [[ "$DRY_RUN" == 'true' ]]; then
+            printf 'outcome=dry_run_ok\n' >> "$GITHUB_OUTPUT"
+            write_multiline_output details "Dry-run merge of ${upstream_label} (${upstream_sha:0:8}) succeeded and passed all fork guardrails."
+            exit 0
+          fi
+
+          workflow_changes="$(git diff --name-only "$base_sha" "$candidate_sha" -- .github/workflows/ || true)"
+          if [[ -n "$workflow_changes" && -z "$SYNC_PAT" ]]; then
+            printf 'outcome=workflow_permission_needed\n' >> "$GITHUB_OUTPUT"
+            write_multiline_output details "$workflow_changes"
+            exit 0
+          fi
+
+          # Stage the verified merge commit on an ephemeral branch without
+          # modifying main until all 4 platform builds pass.
+          git push --force origin "${candidate_sha}:refs/heads/auto-sync/candidate"
+
+          app_version="$(tr -d '\r\n' < VERSION)"
+          core_version="$(sed -n 's/^version=//p' scripts/fetch-proxy-core.sh)"
+          if ! git ls-remote --tags origin "refs/tags/v${app_version}" | grep -q .; then
+            release_tag="v${app_version}"
+            is_prerelease='false'
+          else
+            release_tag="v${app_version}-sync.${candidate_sha:0:7}"
+            is_prerelease='true'
+          fi
+
+          printf 'app_version=%s\n' "$app_version" >> "$GITHUB_OUTPUT"
+          printf 'core_version=%s\n' "$core_version" >> "$GITHUB_OUTPUT"
+          printf 'release_tag=%s\n' "$release_tag" >> "$GITHUB_OUTPUT"
+          printf 'is_prerelease=%s\n' "$is_prerelease" >> "$GITHUB_OUTPUT"
+          printf 'should_build=true\n' >> "$GITHUB_OUTPUT"
+          printf 'outcome=ready\n' >> "$GITHUB_OUTPUT"
+          write_multiline_output details "Candidate ${candidate_sha:0:8} ready for 4-platform builds."
+
+  macos-arm64:
+    needs: prepare
+    if: ${{ needs.prepare.outputs.should_build == 'true' }}
+    uses: ./.github/workflows/macos-build.yml
+    with:
+      ref: ${{ needs.prepare.outputs.candidate_sha }}
+      release: false
+      artifact_name: auto-sync-macos-arm64
+
+  macos-amd64:
+    needs: prepare
+    if: ${{ needs.prepare.outputs.should_build == 'true' }}
+    uses: ./.github/workflows/macos-intel-build.yml
+    with:
+      ref: ${{ needs.prepare.outputs.candidate_sha }}
+      release: false
+      artifact_name: auto-sync-macos-amd64
+
+  linux-amd64:
+    needs: prepare
+    if: ${{ needs.prepare.outputs.should_build == 'true' }}
+    uses: ./.github/workflows/linux-build.yml
+    with:
+      ref: ${{ needs.prepare.outputs.candidate_sha }}
+      release: false
+      artifact_name: auto-sync-linux-amd64
+
+  windows-amd64:
+    needs: prepare
+    if: ${{ needs.prepare.outputs.should_build == 'true' }}
+    uses: ./.github/workflows/windows-build.yml
+    with:
+      ref: ${{ needs.prepare.outputs.candidate_sha }}
+      release: false
+      artifact_name: auto-sync-windows-amd64
+      all_windows_versions: false
+
+  assemble:
+    needs:
+      - prepare
+      - macos-arm64
+      - macos-amd64
+      - linux-amd64
+      - windows-amd64
+    if: >-
+      ${{ needs.prepare.outputs.should_build == 'true' &&
+          needs.macos-arm64.result == 'success' &&
+          needs.macos-amd64.result == 'success' &&
+          needs.linux-amd64.result == 'success' &&
+          needs.windows-amd64.result == 'success' }}
+    runs-on: macos-15
+    timeout-minutes: 30
+    permissions:
+      contents: read
+      actions: read
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.prepare.outputs.candidate_sha }}
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+      - uses: actions/download-artifact@v4
+        with:
+          path: _output/revised-inputs
+      - name: Package macOS DMGs and assemble multi-platform bundle
+        env:
+          APP_VERSION: ${{ needs.prepare.outputs.app_version }}
+          CORE_VERSION: ${{ needs.prepare.outputs.core_version }}
+        run: |
+          set -euo pipefail
+          out="$PWD/_output/revised-release"
+          mkdir -p "$out"
+
+          for arch in arm64 amd64; do
+            dir="$PWD/_output/revised-inputs/auto-sync-macos-${arch}"
+            tarball="$(find "$dir" -type f -name "Cage-${APP_VERSION}-macos-${arch}-test.tar.gz" -print -quit)"
+            if [[ -z "$tarball" ]]; then
+              echo "Missing macOS ${arch} tarball in ${dir}" >&2
+              exit 1
+            fi
+            stage="$(mktemp -d "$RUNNER_TEMP/revised-dmg-${arch}.XXXXXX")"
+            tar -xzf "$tarball" -C "$stage"
+            codesign --verify --deep --strict "$stage/Cage.app"
+            if [[ "$arch" == arm64 ]]; then
+              "$stage/Cage.app/Contents/Resources/mihomo" -v
+            fi
+            ln -s /Applications "$stage/Applications"
+            sed 's/^            //' > "$stage/安装说明 - Read Me.txt" <<EOF
+            Cage ${APP_VERSION} (MeowX core ${CORE_VERSION}, ad-hoc build)
+
+            1. 将 Cage.app 拖入 Applications（应用程序）。
+            2. 首次启动（未公证构建）如提示无法验证开发者，请在终端执行：
+               xattr -dr com.apple.quarantine /Applications/Cage.app
+            3. 打开 Cage 并导入 Clash/Mihomo/MeowX 订阅或分享链接。
+            EOF
+            hdiutil create -volname Cage -srcfolder "$stage" -ov -format UDZO "$out/Cage-${APP_VERSION}-macos-${arch}-adhoc.dmg"
+            rm -rf "$stage"
+          done
+
+          linux_deb="$(find "$PWD/_output/revised-inputs/auto-sync-linux-amd64" -type f -name "Cage-${APP_VERSION}-linux-amd64.deb" -print -quit)"
+          if [[ -z "$linux_deb" ]]; then
+            echo 'Missing Linux .deb package.' >&2
+            exit 1
+          fi
+          cp "$linux_deb" "$out/"
+
+          win_exe="$(find "$PWD/_output/revised-inputs/auto-sync-windows-amd64-windows-2025" -type f -name "Cage-${APP_VERSION}-windows-amd64-setup-unsigned.exe" -print -quit)"
+          if [[ -z "$win_exe" ]]; then
+            echo 'Missing Windows installer.' >&2
+            exit 1
+          fi
+          cp "$win_exe" "$out/"
+
+          node scripts/build-meowx-core.mjs --prefetch-source-only --cache-dir "$out"
+          (
+            cd "$out"
+            shopt -s nullglob
+            files=(Cage-* mihomo-*-source.tar.gz)
+            if [[ "${#files[@]}" -eq 0 ]]; then
+              echo 'No package files assembled.' >&2
+              exit 1
+            fi
+            shasum -a 256 "${files[@]}" > SHA256SUMS
+            cat SHA256SUMS
+          )
+      - name: Upload unified multi-platform packages
+        uses: actions/upload-artifact@v4
+        with:
+          name: auto-sync-revised-packages
+          path: _output/revised-release/
+          if-no-files-found: error
+          overwrite: true
+          compression-level: 0
+          retention-days: 30
+
+  publish:
+    needs:
+      - prepare
+      - assemble
+    if: ${{ needs.prepare.outputs.should_build == 'true' && needs.assemble.result == 'success' }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      contents: write
+      issues: write
+      actions: read
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: main
+          fetch-depth: 0
+          token: ${{ secrets.UPSTREAM_SYNC_PAT || github.token }}
+      - uses: actions/download-artifact@v4
+        with:
+          name: auto-sync-revised-packages
+          path: _output/revised-release
+      - name: Fast-forward main, clean staging branch, and publish release
+        env:
+          GH_TOKEN: ${{ secrets.UPSTREAM_SYNC_PAT || github.token }}
+          REPO: ${{ github.repository }}
+          BASE_SHA: ${{ needs.prepare.outputs.base_sha }}
+          CANDIDATE_SHA: ${{ needs.prepare.outputs.candidate_sha }}
+          UPSTREAM_LABEL: ${{ needs.prepare.outputs.upstream_label }}
+          UPSTREAM_SHA: ${{ needs.prepare.outputs.upstream_sha }}
+          APP_VERSION: ${{ needs.prepare.outputs.app_version }}
+          CORE_VERSION: ${{ needs.prepare.outputs.core_version }}
+          RELEASE_TAG: ${{ needs.prepare.outputs.release_tag }}
+          IS_PRERELEASE: ${{ needs.prepare.outputs.is_prerelease }}
+          PUBLISH_RELEASE: ${{ (github.event_name != 'workflow_dispatch' || inputs.publish_release) && 'true' || 'false' }}
+          RUN_ID: ${{ github.run_id }}
+        run: |
+          set -euo pipefail
+          git fetch origin main "$CANDIDATE_SHA"
+          current_main="$(git rev-parse origin/main)"
+          if [[ "$current_main" != "$BASE_SHA" ]]; then
+            echo "main moved during build ($BASE_SHA -> $current_main); aborting fast-forward." >&2
+            exit 1
+          fi
+          git push origin "${CANDIDATE_SHA}:refs/heads/main"
+          git push origin :refs/heads/auto-sync/candidate || true
+
+          if [[ "$PUBLISH_RELEASE" == 'true' ]]; then
+            shopt -s nullglob
+            assets=(_output/revised-release/*)
+            if [[ "${#assets[@]}" -eq 0 ]]; then
+              echo 'No release assets found.' >&2
+              exit 1
+            fi
+            notes_file="$RUNNER_TEMP/release-notes.md"
+            sed 's/^          //' > "$notes_file" <<EOF
+          Synced with upstream \`Lee-xeo/Claude-Cage\` (${UPSTREAM_LABEL} @ ${UPSTREAM_SHA:0:8}) while preserving all fork customizations:
+
+          - Bundled proxy engine: MeowX core ${CORE_VERSION}
+          - Selectable Debian APT mirrors, hardened subscription fetch, Cloudflare DoH default
+          - Built-in update check & links pointed to \`${REPO}\`
+          - Verified 4-platform builds in Actions run #${RUN_ID}
+          EOF
+            prerelease_args=()
+            if [[ "$IS_PRERELEASE" == 'true' ]]; then
+              prerelease_args=(--prerelease)
+            fi
+            gh release create "$RELEASE_TAG" "${assets[@]}" \
+              --repo "$REPO" \
+              --target "$CANDIDATE_SHA" \
+              "${prerelease_args[@]}" \
+              --title "Cage ${RELEASE_TAG} (MeowX ${CORE_VERSION})" \
+              --notes-file "$notes_file"
+          fi
+
+          open_issues="$(gh issue list --repo "$REPO" --state open --search '[auto-sync] in:title' --json number --jq '.[].number' || true)"
+          for issue_num in $open_issues; do
+            gh issue close "$issue_num" --repo "$REPO" \
+              --comment "Auto-sync recovered and succeeded in run #${RUN_ID} (merged ${UPSTREAM_LABEL}, pushed ${CANDIDATE_SHA:0:8})." || true
+          done
+
+  notify:
+    needs:
+      - prepare
+      - macos-arm64
+      - macos-amd64
+      - linux-amd64
+      - windows-amd64
+      - assemble
+      - publish
+    if: >-
+      ${{ always() && (
+          needs.prepare.result != 'success' ||
+          needs.prepare.outputs.outcome == 'conflict' ||
+          needs.prepare.outputs.outcome == 'guardrail_failed' ||
+          needs.prepare.outputs.outcome == 'workflow_permission_needed' ||
+          (needs.prepare.outputs.should_build == 'true' && (
+            needs.macos-arm64.result != 'success' ||
+            needs.macos-amd64.result != 'success' ||
+            needs.linux-amd64.result != 'success' ||
+            needs.windows-amd64.result != 'success' ||
+            needs.assemble.result != 'success' ||
+            needs.publish.result != 'success'
+          ))
+      ) }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      issues: write
+    steps:
+      - name: Open or update status issue without modifying main
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+          OUTCOME: ${{ needs.prepare.outputs.outcome }}
+          UPSTREAM_LABEL: ${{ needs.prepare.outputs.upstream_label }}
+          UPSTREAM_SHA: ${{ needs.prepare.outputs.upstream_sha }}
+          DETAILS: ${{ needs.prepare.outputs.details }}
+          PREPARE_RESULT: ${{ needs.prepare.result }}
+          MACOS_ARM_RESULT: ${{ needs.macos-arm64.result }}
+          MACOS_INTEL_RESULT: ${{ needs.macos-amd64.result }}
+          LINUX_RESULT: ${{ needs.linux-amd64.result }}
+          WINDOWS_RESULT: ${{ needs.windows-amd64.result }}
+          ASSEMBLE_RESULT: ${{ needs.assemble.result }}
+          PUBLISH_RESULT: ${{ needs.publish.result }}
+        run: |
+          set -euo pipefail
+          title='[auto-sync] 上游同步需要人工处理'
+          body_file="$RUNNER_TEMP/sync-issue.md"
+          sed 's/^          //' > "$body_file" <<EOF
+          自动同步上游 \`Lee-xeo/Claude-Cage\` 时停在了保护检查，你的 \`main\` 分支**未做任何改动**。
+
+          - **目标版本**: \`${UPSTREAM_LABEL:-unknown}\` (\`${UPSTREAM_SHA:0:8}\`)
+          - **阻断阶段**: \`${OUTCOME:-$PREPARE_RESULT}\`
+          - **作业状态**: prepare=${PREPARE_RESULT}, macos-arm64=${MACOS_ARM_RESULT}, macos-amd64=${MACOS_INTEL_RESULT}, linux=${LINUX_RESULT}, windows=${WINDOWS_RESULT}, assemble=${ASSEMBLE_RESULT}, publish=${PUBLISH_RESULT}
+          - **运行日志**: ${RUN_URL}
+
+          ### 详情 / 涉及文件
+          \`\`\`text
+          ${DETAILS:-Check workflow logs for details.}
+          \`\`\`
+
+          ### 建议处理
+          - 若为 \`conflict\` 或 \`guardrail_failed\`：请在本地执行 \`git fetch upstream && git merge upstream/${UPSTREAM_LABEL:-main}\` 手工解决冲突并确认 \`node scripts/check-fork-customizations.mjs\` 通过后推送。
+          - 若为 \`workflow_permission_needed\`：上游修改了 \`.github/workflows/*\`。可在仓库 Settings → Secrets and variables → Actions 中添加拥有 \`repo\` 与 \`workflow\` 权限的 \`UPSTREAM_SYNC_PAT\`，或在本地完成本次合并。
+          EOF
+
+          existing="$(gh issue list --repo "$REPO" --state open --search '[auto-sync] in:title' --json number --jq '.[0].number // empty' || true)"
+          if [[ -n "$existing" ]]; then
+            gh issue edit "$existing" --repo "$REPO" --title "$title" --body-file "$body_file"
+            gh issue comment "$existing" --repo "$REPO" --body "最新一次自动同步检查仍需处理（${RUN_URL}）。"
+          else
+            gh issue create --repo "$REPO" --title "$title" --body-file "$body_file"
+          fi

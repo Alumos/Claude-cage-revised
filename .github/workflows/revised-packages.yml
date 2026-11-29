@@ -66,7 +66,8 @@ jobs:
           node scripts/check-repository-files.mjs
           node scripts/check-script-syntax.mjs
           node scripts/check-version.mjs
-          node --test scripts/build-meowx-core.test.mjs scripts/prepare-release-assets.test.mjs scripts/release-control.test.mjs scripts/fetch-build-artifact.test.mjs
+          node scripts/check-fork-customizations.mjs
+          node --test scripts/build-meowx-core.test.mjs scripts/merge-locales.test.mjs scripts/check-fork-customizations.test.mjs scripts/prepare-release-assets.test.mjs scripts/release-control.test.mjs scripts/fetch-build-artifact.test.mjs ui/src/interface-language.test.mjs ui/src/debian-mirrors.test.mjs
 
   macos-arm64:
     needs: preflight
@@ -313,8 +314,14 @@ jobs:
             tag="$REF_NAME"
           elif [[ -n "$INPUT_TAG" ]]; then
             tag="$INPUT_TAG"
+          elif ! gh release view "v${version}" --repo "$REPO" >/dev/null 2>&1; then
+            tag="v${version}"
           else
-            tag="revised-v${version}-${BUILD_SHA:0:7}"
+            tag="v${version}-r.${BUILD_SHA:0:7}"
+          fi
+          prerelease_args=()
+          if [[ "$tag" == *-* && "$EVENT_NAME" != push && -z "$INPUT_TAG" ]]; then
+            prerelease_args=(--prerelease)
           fi
           shopt -s nullglob
           assets=(_output/revised-release/*)
@@ -331,12 +338,13 @@ jobs:
           elif [[ "$EVENT_NAME" == push ]]; then
             gh release create "$tag" "${assets[@]}" \
               --repo "$REPO" \
-              --title "Claude Cage Revised ($tag)" \
+              --title "Cage $tag (MeowX $core_version)" \
               --notes "$notes"
           else
             gh release create "$tag" "${assets[@]}" \
               --repo "$REPO" \
               --target "$BUILD_SHA" \
-              --title "Claude Cage Revised ($tag)" \
+              "${prerelease_args[@]}" \
+              --title "Cage $tag (MeowX $core_version)" \
               --notes "$notes"
           fi

@@ -10,7 +10,7 @@ import (
 	"golang.org/x/mod/semver"
 )
 
-const Repository = "Lee-xeo/Claude-Cage"
+const Repository = "Alumos/Claude-cage-revised"
 const ReleasesURL = "https://api.github.com/repos/" + Repository + "/releases?per_page=100"
 
 // Releases must stay below the limit of every published App that still updates
@@ -36,26 +36,26 @@ type Candidate struct {
 	Checksums Asset  `json:"checksums"`
 }
 
-func archiveName(version, goos, goarch string) (string, error) {
+func archiveNames(version, goos, goarch string) ([]string, error) {
 	switch {
 	case goos == "darwin" && goarch == "arm64":
-		return "Cage-" + version + "-macos-arm64.dmg", nil
+		return []string{"Cage-" + version + "-macos-arm64.dmg", "Cage-" + version + "-macos-arm64-adhoc.dmg"}, nil
 	case goos == "darwin" && goarch == "amd64":
-		return "Cage-" + version + "-macos-amd64.dmg", nil
+		return []string{"Cage-" + version + "-macos-amd64.dmg", "Cage-" + version + "-macos-amd64-adhoc.dmg"}, nil
 	case goos == "windows" && goarch == "amd64":
-		return "Cage-" + version + "-windows-amd64-setup.exe", nil
+		return []string{"Cage-" + version + "-windows-amd64-setup.exe", "Cage-" + version + "-windows-amd64-setup-unsigned.exe"}, nil
 	// Linux uses the Debian package manager to install this asset.
 	case goos == "linux" && goarch == "amd64":
-		return "Cage-" + version + "-linux-amd64.deb", nil
+		return []string{"Cage-" + version + "-linux-amd64.deb"}, nil
 	case goos == "android" && goarch == "arm64":
-		return "Cage-" + version + "-android-arm64.apk", nil
+		return []string{"Cage-" + version + "-android-arm64.apk"}, nil
 	default:
-		return "", errors.New("此平台尚无 Cage 应用内更新发行包")
+		return nil, errors.New("此平台尚无 Cage 应用内更新发行包")
 	}
 }
 
 func Select(releases []Release, current, goos, goarch string) (*Candidate, error) {
-	if _, err := archiveName(current, goos, goarch); err != nil {
+	if _, err := archiveNames(current, goos, goarch); err != nil {
 		return nil, err
 	}
 	currentTag := "v" + current
@@ -76,13 +76,18 @@ func Select(releases []Release, current, goos, goarch string) (*Candidate, error
 			continue
 		}
 		c := Candidate{Version: v}
-		name, _ := archiveName(v, goos, goarch)
+		names, _ := archiveNames(v, goos, goarch)
+		bestRank := len(names)
 		for _, a := range r.Assets {
 			if a.State != "uploaded" {
 				continue
 			}
-			if a.Name == name && a.Size > 0 && a.Size <= MaxArchive {
-				c.Archive = a
+			for rank, name := range names {
+				if rank < bestRank && a.Name == name && a.Size > 0 && a.Size <= MaxArchive {
+					c.Archive = a
+					bestRank = rank
+					break
+				}
 			}
 			if a.Name == "SHA256SUMS" && a.Size > 0 && a.Size <= 64<<10 {
 				c.Checksums = a
@@ -92,7 +97,7 @@ func Select(releases []Release, current, goos, goarch string) (*Candidate, error
 			continue
 		}
 		base := "https://github.com/" + Repository + "/releases/download/" + r.Tag + "/"
-		if c.Archive.URL != base+name || (c.Checksums.URL != "" && c.Checksums.URL != base+"SHA256SUMS") {
+		if c.Archive.URL != base+c.Archive.Name || (c.Checksums.URL != "" && c.Checksums.URL != base+"SHA256SUMS") {
 			continue
 		}
 		if c.Archive.Digest == "" && c.Checksums.URL == "" {

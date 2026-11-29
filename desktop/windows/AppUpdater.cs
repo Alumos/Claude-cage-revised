@@ -169,21 +169,10 @@ internal sealed class AppUpdater : IDisposable
 
     private static bool DefaultCanUpgradeUnsigned()
     {
-        if (Environment.GetEnvironmentVariable("CAGE_DISABLE_OFFICIAL_UPGRADE") == "1") return false;
-        try
-        {
-            var target = AppContext.BaseDirectory.TrimEnd(Path.DirectorySeparatorChar);
-            if (string.IsNullOrEmpty(target)) return false;
-            UpdatePolicy.PlainPath(target);
-            var idPath = Path.Combine(target, "Cage.install-id");
-            if (!File.Exists(idPath)) return false;
-            UpdatePolicy.PlainPath(idPath);
-            return File.ReadAllText(idPath).Trim() == "io.github.lee-xeo.claude-cage";
-        }
-        catch (Exception error) when (error is IOException or UnauthorizedAccessException or InvalidDataException)
-        {
-            return false;
-        }
+        // This fork publishes unsigned installers on Alumos/Claude-cage-revised, so
+        // unsigned builds fall back to the manual release page rather than verifying
+        // the upstream publisher's EV Authenticode certificate.
+        return false;
     }
 
     private void Change(string phase, string message, bool retryable = false, string retryAt = "")
