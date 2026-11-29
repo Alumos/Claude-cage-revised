@@ -152,7 +152,7 @@ jobs:
             if ! node scripts/merge-locales.mjs; then
               git merge --abort || true
               printf 'outcome=conflict\n' >> "$GITHUB_OUTPUT"
-              write_multiline_output details "Locale 3-way merge failed on:\n${unmerged}"
+              write_multiline_output details $'Locale 3-way merge failed on:\n'"${unmerged}"
               exit 0
             fi
           fi
@@ -302,14 +302,14 @@ jobs:
               "$stage/Cage.app/Contents/Resources/mihomo" -v
             fi
             ln -s /Applications "$stage/Applications"
-            sed 's/^            //' > "$stage/安装说明 - Read Me.txt" <<EOF
-            Cage ${APP_VERSION} (MeowX core ${CORE_VERSION}, ad-hoc build)
+            cat > "$stage/安装说明 - Read Me.txt" <<EOF
+          Cage ${APP_VERSION} (MeowX core ${CORE_VERSION}, ad-hoc build)
 
-            1. 将 Cage.app 拖入 Applications（应用程序）。
-            2. 首次启动（未公证构建）如提示无法验证开发者，请在终端执行：
-               xattr -dr com.apple.quarantine /Applications/Cage.app
-            3. 打开 Cage 并导入 Clash/Mihomo/MeowX 订阅或分享链接。
-            EOF
+          1. 将 Cage.app 拖入 Applications（应用程序）。
+          2. 首次启动（未公证构建）如提示无法验证开发者，请在终端执行：
+             xattr -dr com.apple.quarantine /Applications/Cage.app
+          3. 打开 Cage 并导入 Clash/Mihomo/MeowX 订阅或分享链接。
+          EOF
             hdiutil create -volname Cage -srcfolder "$stage" -ov -format UDZO "$out/Cage-${APP_VERSION}-macos-${arch}-adhoc.dmg"
             rm -rf "$stage"
           done
@@ -404,7 +404,7 @@ jobs:
               exit 1
             fi
             notes_file="$RUNNER_TEMP/release-notes.md"
-            sed 's/^          //' > "$notes_file" <<EOF
+            cat > "$notes_file" <<EOF
           Synced with upstream \`Lee-xeo/Claude-Cage\` (${UPSTREAM_LABEL} @ ${UPSTREAM_SHA:0:8}) while preserving all fork customizations:
 
           - Bundled proxy engine: MeowX core ${CORE_VERSION}
@@ -425,10 +425,11 @@ jobs:
           fi
 
           open_issues="$(gh issue list --repo "$REPO" --state open --search '[auto-sync] in:title' --json number --jq '.[].number' || true)"
-          for issue_num in $open_issues; do
+          while IFS= read -r issue_num; do
+            [[ -n "$issue_num" ]] || continue
             gh issue close "$issue_num" --repo "$REPO" \
               --comment "Auto-sync recovered and succeeded in run #${RUN_ID} (merged ${UPSTREAM_LABEL}, pushed ${CANDIDATE_SHA:0:8})." || true
-          done
+          done <<< "$open_issues"
 
   notify:
     needs:
@@ -479,7 +480,7 @@ jobs:
           set -euo pipefail
           title='[auto-sync] 上游同步需要人工处理'
           body_file="$RUNNER_TEMP/sync-issue.md"
-          sed 's/^          //' > "$body_file" <<EOF
+          cat > "$body_file" <<EOF
           自动同步上游 \`Lee-xeo/Claude-Cage\` 时停在了保护检查，你的 \`main\` 分支**未做任何改动**。
 
           - **目标版本**: \`${UPSTREAM_LABEL:-unknown}\` (\`${UPSTREAM_SHA:0:8}\`)
