@@ -23,6 +23,7 @@ import (
 	"github.com/sylvinus/agent-vm/internal/host"
 	"github.com/sylvinus/agent-vm/internal/hostimage"
 	"github.com/sylvinus/agent-vm/internal/managedproxy"
+	"github.com/sylvinus/agent-vm/internal/usererror"
 	"github.com/sylvinus/agent-vm/internal/vm"
 	"github.com/sylvinus/agent-vm/internal/vmname"
 )
@@ -301,7 +302,8 @@ func (s *Server) monitor(ctx context.Context) {
 }
 
 func (s *Server) runCage(args ...string) error {
-	if len(args) > 0 && args[0] == "up" {
+	boot := len(args) > 0 && args[0] == "vm-start"
+	if boot {
 		if err := s.requireCurrentLinuxTransferMount(); err != nil {
 			return err
 		}
@@ -309,7 +311,7 @@ func (s *Server) runCage(args ...string) error {
 	ctx := s.operationContext()
 	// Setup and startup can both install dependencies. Downloads own their
 	// inactivity timeouts; the operation context still permits an explicit stop.
-	if len(args) != 1 || (args[0] != "setup" && args[0] != "up") {
+	if !boot && (len(args) != 1 || args[0] != "setup") {
 		var cancel context.CancelFunc
 		ctx, cancel = context.WithTimeout(ctx, 30*time.Minute)
 		defer cancel()
@@ -339,7 +341,7 @@ func (s *Server) runCage(args ...string) error {
 	if tls12Compat {
 		cmd.Env = append(cmd.Env, cage.InstallTLS12Env+"=1")
 	}
-	if len(args) > 0 && args[0] == "up" {
+	if boot {
 		if v := resolvedGuestTheme(s.profile); v != "" {
 			cmd.Env = append(cmd.Env, cage.GuestThemeEnv+"="+v)
 		}
@@ -350,7 +352,7 @@ func (s *Server) runCage(args ...string) error {
 		if errors.Is(ctx.Err(), context.Canceled) {
 			return context.Canceled
 		}
-		action := map[string]string{"setup": "准备 Linux 环境", "up": "启动环境", "down": "停止环境", "stop": "停止环境"}[args[0]]
+		action := map[string]string{"setup": "准备 Linux 环境", "vm-start": "启动环境", "down": "停止环境", "stop": "停止环境"}[args[0]]
 		if action == "" {
 			action = "执行环境操作"
 		}
@@ -359,20 +361,42 @@ func (s *Server) runCage(args ...string) error {
 		}
 		// CLI failures can include the original QEMU stderr before a generic
 		// "Failed to start base VM" footer. Surface that reason in job.error.
-		for _, line := range strings.Split(s.jobs.snapshot().Log, "\n") {
+		output := s.jobs.snapshot().Log
+		if strings.Contains(output, cage.WindowsStartupMemoryLow) {
+			return usererror.New(action, cage.WindowsStartupMemoryLow, "请关闭占用内存的应用，释放内存后重试。", err)
+		}
+		if strings.Contains(output, cage.QEMUGuestMemoryFailure) {
+			return usererror.New(action, "虚拟机内存分配失败", "请关闭占用内存的应用，或在“计算资源”中调低内存上限后重试。", err)
+		}
+		for _, line := range strings.Split(output, "\n") {
 			if _, reason, ok := strings.Cut(line, "Error: QEMU 启动失败："); ok {
 				return fmt.Errorf("%s失败：虚拟机未能启动。QEMU 启动失败：%s。请查看操作详情；仍无法启动时，在设置中导出诊断包。", action, reason)
 			}
 		}
-		if packageErr := packageInstallFailure(action, errors.Join(ctx.Err(), err), s.jobs.snapshot().Log); packageErr != nil {
+		if packageErr := packageInstallFailure(action, errors.Join(ctx.Err(), err), output); packageErr != nil {
 			return packageErr
 		}
 		diagnostics.Log("error", "environment-operation", fmt.Sprintf("operation=%s error=%v context=%v", args[0], err, ctx.Err()))
-		return executionFailure(action, errors.Join(ctx.Err(), err), s.jobs.snapshot().Log)
+		return executionFailure(action, errors.Join(ctx.Err(), err), output)
 	}
 	return nil
 }
+func setupProxyPreflightFailure(cause error) error {
+	reason := "启动前的代理出口检查未通过"
+	if errors.Is(cause, cage.ErrProxyConnectFailed) {
+		// The SOCKS core can acknowledge CONNECT before dialing the upstream.
+		// A failed exit probe alone cannot identify which hop failed.
+		reason = "代理出口预检未通过，首跳状态未确定，请检查宿主机经物理网卡到首跳节点端口的连接"
+	}
+	detail := usererror.Display("验证代理出口", cause, "请重新检测；仍失败时导出诊断包。")
+	return usererror.New("启动环境", reason, detail.Error(), cause)
+}
+
 func (s *Server) startEnvironment(syncTimezone bool) error {
+	return s.startEnvironmentDisk(syncTimezone, false)
+}
+
+func (s *Server) startEnvironmentDisk(syncTimezone, rebuild bool) error {
 	s.desktopViews.reset()
 	s.browserViews.reset()
 	s.controlSession.close()
@@ -464,25 +488,27 @@ func (s *Server) startEnvironment(syncTimezone bool) error {
 		}
 	}
 
-	attachErr := s.attach()
-	if guestComponentsUnavailable(attachErr) {
-		return s.synchronizeEnvironment()
-	}
-	if attachErr == nil {
-		client, gateErr := s.gateClient()
-		if gateErr == nil {
-			state, e := client.Status(context.Background())
-			if e == nil {
-				if state.Mode == cage.GateOpen && state.Report != nil && state.Report.Authorizes(state.RunID, cfg.Fingerprint(), time.Now()) == nil {
-					s.publishGate(state)
-					return nil
-				}
-				return s.checkNetworkIfWanted()
-			}
+	if !rebuild {
+		attachErr := s.attach()
+		if guestComponentsUnavailable(attachErr) {
+			return s.synchronizeEnvironment()
 		}
-		s.setMessage("正在重启环境以加载 VM 外网络门槛…")
-		if err := s.stopEnvironment(); err != nil {
-			return err
+		if attachErr == nil {
+			client, gateErr := s.gateClient()
+			if gateErr == nil {
+				state, e := client.Status(context.Background())
+				if e == nil {
+					if state.Mode == cage.GateOpen && state.Report != nil && state.Report.Authorizes(state.RunID, cfg.Fingerprint(), time.Now()) == nil {
+						s.publishGate(state)
+						return nil
+					}
+					return s.checkNetworkIfWanted()
+				}
+			}
+			s.setMessage("正在重启环境以加载 VM 外网络门槛…")
+			if err := s.stopEnvironment(); err != nil {
+				return err
+			}
 		}
 	}
 	s.mu.Lock()
@@ -498,7 +524,7 @@ func (s *Server) startEnvironment(syncTimezone bool) error {
 		return err
 	}
 	if probeErr != nil && !s.environmentPrepared() {
-		return probeErr
+		return setupProxyPreflightFailure(probeErr)
 	}
 	if cfg.ExitPolicy.NeedsBinding() && loc.IP != "" && !s.vmRunning() {
 		bound := cfg.ExitPolicy.BindMissing(loc.exitLocation())
@@ -537,11 +563,15 @@ func (s *Server) startEnvironment(syncTimezone bool) error {
 		if err = s.runCage("setup"); err != nil {
 			return err
 		}
-		job.setSetupProgress(&SetupProgress{Phase: "services", Label: "正在启动浏览器和编辑器"})
+		job.setSetupProgress(&SetupProgress{Phase: "services", Label: "正在启动本机环境"})
 		defer job.setSetupProgress(nil)
 	}
-	s.setMessage("正在启动浏览器、编辑器与共享文件…")
-	if err = s.runCage("up"); err != nil {
+	s.setMessage("正在启动本机环境与共享文件…")
+	boot := []string{"vm-start"}
+	if rebuild {
+		boot = append(boot, "--reset")
+	}
+	if err = s.runCage(boot...); err != nil {
 		return err
 	}
 	for i := 0; i < 8; i++ {
@@ -581,9 +611,15 @@ func (s *Server) stopEnvironment() (returned error) {
 	s.guestManifest = nil
 	s.setGuestUpdateLocked(false, "")
 	s.safety.Error = ""
+	for use := range s.hostCLIUses {
+		if use.cancel != nil {
+			use.cancel()
+		}
+	}
 	s.mu.Unlock()
 	s.terminals.closeAll()
 	s.mobileCLI.stopAll()
+	s.desktopAppOps.cancelAll()
 	s.closeProjectShares()
 	s.closeHostTools()
 	s.notifications.stopWatcher()
@@ -661,6 +697,8 @@ func (s *Server) applyWithOptions(v savedProfile, validate, saveStaticDraft bool
 	}
 	// Network endpoints are generated by the node manager, including restore.
 	v.Config.ProxyURL, v.Config.ProxyRevision = old.ProxyURL, old.ProxyRevision
+	// The guest identity lives outside settings and is loaded anew on each read.
+	v.Config.GuestProfile = old.GuestProfile
 	s.mu.Lock()
 	oldPrefs := s.preferences
 	resumeVersion := s.safety.pauseVersion

@@ -110,6 +110,7 @@ export function WorkspaceTabs({
   };
   const finishDrag = (commit, event) => {
     const current = pointer.current;
+    if (event && current?.pointerId !== event.pointerId) return;
     pointer.current = null;
     setDrag(null);
     splitDrag.clear();
@@ -155,15 +156,15 @@ export function WorkspaceTabs({
     const group = horizontal || vertical ? items.filter(item =>
       Boolean(saved[item.id]?.pinned) === Boolean(saved[tab.id]?.pinned)) : items;
     pointer.current = {
-      id: tab.id, startX: event.clientX, startY: event.clientY,
+      id: tab.id, pointerId: event.pointerId, startX: event.clientX, startY: event.clientY,
       items, group, order: items.map(item => item.id), moved: false,
     };
     (event.target.closest("button") || event.currentTarget).setPointerCapture(event.pointerId);
   };
   const moveDrag = (event) => {
     const current = pointer.current;
-    if (!current) return;
-    if (!event.buttons) return finishDrag(false);
+    // Captured WebKit drags may report buttons=0 before pointerup.
+    if (current?.pointerId !== event.pointerId) return;
     let dx = event.clientX - current.startX;
     if (!current.moved && Math.hypot(dx, event.clientY - current.startY) < 5) return;
     current.moved = true;
@@ -339,10 +340,8 @@ export function WorkspaceTabs({
               onPointerDown={(event) => startDrag(event, tab)}
               onPointerMove={moveDrag}
               onPointerUp={(event) => finishDrag(true, event)}
-              onPointerCancel={() => finishDrag(false)}
-              onLostPointerCapture={() => {
-                if (pointer.current) finishDrag(false);
-              }}
+              onPointerCancel={event => finishDrag(false, event)}
+              onLostPointerCapture={event => finishDrag(false, event)}
               onClickCapture={(event) => {
                 if (event.detail && suppressClick.current) {
                   event.preventDefault();
@@ -356,7 +355,7 @@ export function WorkspaceTabs({
                 className={tab.historySession ? "sidebar-session" : undefined}
                 aria-busy={opening || undefined}
                 aria-describedby={openError ? errorID : undefined}
-                aria-description={runningElsewhere ? runningNotice : undefined}
+                aria-description={tab.sessionPaused ? tr("已暂停") : runningElsewhere ? runningNotice : undefined}
                 aria-label={tab.claudeLabel ? `${title} · ${tab.claudeLabel}` : title}
                 aria-selected={tab.historySession ? undefined : tab.id === active}
                 aria-keyshortcuts={onSidebarReorder && tabs.length > 1 ? "Alt+ArrowUp Alt+ArrowDown" : undefined}
@@ -412,7 +411,8 @@ export function WorkspaceTabs({
                 <span>{title}</span>
                 {tab.claudeLabel && <small className="claude-tab-profile">{tab.claudeLabel}</small>}
                 {saved[tab.id]?.pinned && <Pin size={11} className="tab-pin" />}
-                {!horizontal && !vertical && (opening || tab.sessionActive && !runningElsewhere) &&
+                {tab.sessionPaused && <small className="session-paused-label">{tr("已暂停")}</small>}
+                {!tab.sessionPaused && !horizontal && !vertical && (opening || tab.sessionActive && !runningElsewhere) &&
                   <LoaderCircle size={13} className="spin session-activity" role="img" aria-label={opening ? tr("正在打开会话") : tr("会话正在运行")} />}
               </button>
               {!horizontal && !vertical && runningElsewhere &&

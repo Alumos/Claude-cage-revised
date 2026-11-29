@@ -219,6 +219,9 @@ internal sealed class MainWindow : Form
         Script($"window.cageWindowVisible = {(visible ? "true" : "false")}; window.dispatchEvent(new Event('cage-window-visibility'));");
         PublishFocus(visible && Form.ActiveForm == this);
     }
+    internal Task<int> RunCLIUpdate(Stream stream, UpdateClients clients, CancellationToken lifetime) =>
+        InvokeAsync<int>(async token => await updater.RunCLI(stream, stream, clients, token), lifetime);
+
     private void PublishUpdate(Dictionary<string, object?> state) {
         if (state.TryGetValue("phase", out var phase) && phase as string == "failed") _ = Backend.Report("App update failed: " + state.GetValueOrDefault("message"));
         Script("window.dispatchEvent(new CustomEvent('cage-app-update',{detail:" + JsonSerializer.Serialize(state) + "}));");
@@ -415,14 +418,15 @@ internal sealed class MainWindow : Form
 
     private async Task Bootstrap(params string[] options)
     {
-        if (bootstrapping || web.CoreWebView2 == null) return;
+        if (bootstrapping || web.CoreWebView2 == null || updater.Installing) return;
         bootstrapping = true;
         message.Text = InterfaceLanguage.Text("正在连接 Cage 工作台…"); status.Show(); status.BringToFront();
         retry.Hide(); existing.Hide(); complete.Hide();
         try
         {
             smokePhase = "starting_backend";
-            var (exit, data) = await Backend.Json(["desktop", "--json", ..options], lifetime.Token);
+            TimeSpan? deadline = options.Contains("--complete-update") ? Backend.UpdateStopDeadline : null;
+            var (exit, data) = await Backend.Json(["desktop", "--json", ..options], lifetime.Token, deadline);
             smokePhase = "backend_returned";
             if (exit != 0) throw new IOException(data.Text("message") is { Length: > 0 } detail ? detail : InterfaceLanguage.Text("工作台未能启动"));
             controllerNeedsUpdate = data.Text("status") != "ready";
@@ -595,7 +599,7 @@ internal sealed class MainWindow : Form
                 }
                 case "clipboardReadContent":
                     if (Clipboard.ContainsFileDropList()) result = RememberFiles(Clipboard.GetFileDropList().Cast<string>().ToArray());
-                    else if (SharedClipboard.RichText() is { } copiedText) result = new { text = copiedText };
+                    else if (SharedClipboard.RichText(Clipboard.GetDataObject()) is { } copiedText) result = new { text = copiedText };
                     else if (Clipboard.ContainsImage())
                     {
                         using var clipboardImage = Clipboard.GetImage() ?? throw new InvalidDataException("无法读取剪贴板图片");
@@ -709,6 +713,7 @@ internal sealed class MainWindow : Form
                     System.Diagnostics.Process.Start(new System.Diagnostics.ProcessStartInfo("ms-settings:notifications") { UseShellExecute = true });
                     result = true; break;
                 case "refreshSession":
+                    if (updater.Installing) throw new IOException("正在安装更新，Cage 将自动重新启动");
                     var (exit, data) = await Backend.Json(controllerNeedsUpdate ? ["desktop", "--json", "--existing"] : ["desktop", "--json"], lifetime.Token);
                     if (exit != 0) throw new IOException("工作台会话恢复失败");
                     result = new { url = UpdatePolicy.Entry(data.Text("url")).AbsoluteUri }; break;

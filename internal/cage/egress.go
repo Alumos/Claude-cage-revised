@@ -51,13 +51,14 @@ type socksHandshaker interface {
 // before one of them tries the primary first again.
 var dnsPrimaryRetryInterval = 5 * time.Minute
 
-// dnsAttemptTimeout bounds one DoH attempt when only a single endpoint is
-// configured. When backup endpoints are available, dnsMultiEndpointAttemptTimeout
-// prevents a silently blackholed primary from consuming the guest's 5-second
-// UDP resolver window before failover can try the next endpoint.
-var (
-	dnsAttemptTimeout              = 6 * time.Second
-	dnsMultiEndpointAttemptTimeout = 2500 * time.Millisecond
+// The guest resolver (glibc) waits 5s per UDP query, and the forwarder passes
+// no deadline. While an untried endpoint remains, an attempt gets
+// dnsFailoverAttemptTimeout so a silently dropped endpoint leaves time for the
+// next one to answer inside that window; revisiting an endpoint keeps the
+// longer dnsAttemptTimeout for slow proxies.
+const (
+	dnsAttemptTimeout         = 6 * time.Second
+	dnsFailoverAttemptTimeout = 2500 * time.Millisecond
 )
 
 // dnsStart returns the endpoint a query tries first: the one that answered
@@ -272,10 +273,6 @@ func (e *Egress) ExchangeDNS(ctx context.Context, q *dns.Msg) (*dns.Msg, error) 
 		}
 		return -1
 	}
-	attemptTimeout := dnsAttemptTimeout
-	if len(endpoints) > 1 {
-		attemptTimeout = dnsMultiEndpointAttemptTimeout
-	}
 	cursor := start
 	for attempt := 0; attempt < attempts; attempt++ {
 		if ctx.Err() != nil {
@@ -288,6 +285,13 @@ func (e *Egress) ExchangeDNS(ctx context.Context, q *dns.Msg) (*dns.Msg, error) 
 			break
 		}
 		cursor = (index + 1) % len(endpoints)
+		// Each of the first len(endpoints) attempts reaches a different
+		// endpoint, so another untried endpoint follows this one.
+		failover := attempt+1 < len(endpoints)
+		attemptTimeout := dnsAttemptTimeout
+		if failover {
+			attemptTimeout = dnsFailoverAttemptTimeout
+		}
 		attemptCtx, done := context.WithTimeout(ctx, attemptTimeout)
 		answer, retry, reason, attemptErr := e.exchangeDNSOnce(attemptCtx, endpoints[index], q.Id, wire)
 		done()
@@ -319,7 +323,7 @@ func (e *Egress) ExchangeDNS(ctx context.Context, q *dns.Msg) (*dns.Msg, error) 
 			continue
 		}
 		e.client.CloseIdleConnections()
-		if attempt < 2 && attempt+1 < attempts && nextEndpoint(cursor) == index {
+		if attempt < 2 && attempt+1 < attempts && !failover {
 			select {
 			case <-ctx.Done():
 				err = e.dnsUnavailable(ctx.Err())

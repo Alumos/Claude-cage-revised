@@ -82,7 +82,9 @@ func TestDNSFailsOverToBackupEndpointThroughProxy(t *testing.T) {
 	}
 }
 
-func TestDNSFailsOverWithinGuestWindowWhenPrimaryTimesOut(t *testing.T) {
+// A silently dropped primary must not use up the guest resolver's 5-second
+// window before the backup is tried.
+func TestDNSFailsOverToBackupWithinGuestTimeoutWhenPrimaryHangs(t *testing.T) {
 	var primaryHits, backupHits atomic.Int32
 	var backupDown atomic.Bool
 	release := make(chan struct{})
@@ -93,12 +95,11 @@ func TestDNSFailsOverWithinGuestWindowWhenPrimaryTimesOut(t *testing.T) {
 		case <-release:
 		}
 	}))
-	t.Cleanup(func() {
-		close(release)
-		primary.Close()
-	})
+	t.Cleanup(primary.Close)
+	t.Cleanup(func() { close(release) })
 	backup := dohServer(t, &backupDown, &backupHits)
 	p, connects := testProxy(t)
+	defer p.Close()
 	c := DefaultConfig()
 	c.ProxyURL, c.DNSURL = p.URL, primary.URL
 	c.DNS = NewDNSOptions([]string{backup.URL}, nil, false)
@@ -110,21 +111,25 @@ func TestDNSFailsOverWithinGuestWindowWhenPrimaryTimesOut(t *testing.T) {
 	pool := primary.Client().Transport.(*http.Transport).TLSClientConfig.RootCAs.Clone()
 	pool.AddCert(backup.Certificate())
 	e.client.Transport.(*http.Transport).TLSClientConfig = &tls.Config{RootCAs: pool}
-
-	// Simulate the guest's 5-second UDP resolver timeout: a silently
-	// blackholed primary must time out early enough for failover to succeed.
+	q := new(dns.Msg).SetQuestion("deb.debian.org.", dns.TypeA)
 	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
 	defer cancel()
-	q := new(dns.Msg).SetQuestion("deb.debian.org.", dns.TypeA)
+	began := time.Now()
 	if _, err := e.ExchangeDNS(ctx, q); err != nil {
-		t.Fatalf("failover did not complete within 5s guest window: %v", err)
+		t.Fatalf("backup did not answer within the guest window: %v", err)
+	}
+	if elapsed := time.Since(began); elapsed >= 4*time.Second {
+		t.Fatalf("failover took %v", elapsed)
 	}
 	if primaryHits.Load() != 1 || backupHits.Load() != 1 || connects.Load() == 0 {
-		t.Fatalf("unexpected failover counts: primary=%d backup=%d connects=%d", primaryHits.Load(), backupHits.Load(), connects.Load())
+		t.Fatalf("failover order wrong: primary=%d backup=%d connects=%d", primaryHits.Load(), backupHits.Load(), connects.Load())
 	}
-	// Subsequent queries stay on the healthy backup without waiting on primary.
+	began = time.Now()
 	if _, err := e.ExchangeDNS(t.Context(), q); err != nil || primaryHits.Load() != 1 || backupHits.Load() != 2 {
-		t.Fatalf("backup not preferred after timeout failover: err=%v primary=%d backup=%d", err, primaryHits.Load(), backupHits.Load())
+		t.Fatalf("answering backup not preferred: %v primary=%d backup=%d", err, primaryHits.Load(), backupHits.Load())
+	}
+	if elapsed := time.Since(began); elapsed >= time.Second {
+		t.Fatalf("preferred backup still waited %v", elapsed)
 	}
 }
 

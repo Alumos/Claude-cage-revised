@@ -26,17 +26,14 @@ import {
   Trash2,
   UsersRound,
 } from "lucide-react";
-import { EnvironmentShield } from "./environment-shield";
 import logo from "./logo.png";
 import claudeLogo from "./claude-logo.svg";
 import { dropAfter, isClientProjectPath, moveItem, orderedProjects as sortProjects, projectName } from "./workspace-state.mjs";
 import { WorkspaceTabs } from "./workspace-tabs";
-import { projectSessionRows, sessionKey, unassignedTerminalTabs } from "./session-order.mjs";
+import { SESSION_PREVIEW_LIMIT, previewSessionRows, projectSessionRows, sessionKey, unassignedTerminalTabs } from "./session-order.mjs";
 import { AccountMenu } from "./account";
 import { useSSHNavigation } from "./remote-hosts";
 import { useTranslation } from "./interface-language.mjs";
-
-const SESSION_PREVIEW_LIMIT = 5;
 
 function ProjectActionMenu({
   menu,
@@ -422,7 +419,17 @@ export function WorkspaceSidebar({
             <div className="sidebar-nav-divider" aria-hidden="true" />
             {plugins && <HostPluginsNav open={plugins.open} onOpen={plugins.onOpen} />}
             {onTailscale && <button className={`sidebar-link ${tailscaleOpen ? "selected" : ""}`} aria-current={tailscaleOpen ? "page" : undefined} onClick={onTailscale} aria-label={tr("打开 Tailscale")}><Network size={17} />Tailscale</button>}
-            {plugins?.pages?.length > 0 && <PluginPagesNav pages={plugins.pages} selected={plugins.pageOpen} floatingOpen={plugins.floatingOpen} onOpen={plugins.onView} />}
+            {plugins?.pages?.length > 0 && (
+              <PluginPagesNav
+                pages={plugins.pages}
+                selected={plugins.pageOpen}
+                floatingOpen={plugins.floatingOpen}
+                desktopRunning={plugins.desktopRunning}
+                disabled={!running}
+                onOpen={plugins.onView}
+                onDesktopStop={plugins.onDesktopStop}
+              />
+            )}
           </>
         )}
       </nav>
@@ -482,7 +489,7 @@ export function WorkspaceSidebar({
           for (const row of rows) rowMetadata[row.id] = { ...saved[row.id], pinned: row.sessionPinned };
           const expanded = !collapsed[path];
           const showAllSessions = Boolean(allSessionsShown[path]);
-          const visibleRows = showAllSessions ? rows : rows.slice(0, SESSION_PREVIEW_LIMIT);
+          const visibleRows = previewSessionRows(rows, active, showAllSessions);
           return (
             <section
               className="sidebar-project"
@@ -636,7 +643,7 @@ export function WorkspaceSidebar({
                       splitDrag={splitDrag}
                     />
                   )}
-                  {rows.length > SESSION_PREVIEW_LIMIT && (
+                  {(showAllSessions ? rows.length > SESSION_PREVIEW_LIMIT : rows.length > visibleRows.length) && (
                     <button
                       className="project-session-toggle"
                       aria-expanded={showAllSessions}
@@ -682,7 +689,6 @@ export function WorkspaceSidebar({
         <button className="sidebar-status" onClick={onSafety}>
           <i className={`status-dot ${network.mode}`} />
           <span>{healthy ? tr("环境运行正常") : runtimeLabel}</span>
-          <EnvironmentShield size={17} healthy={healthy} />
         </button>
         <div className="sidebar-footer-actions">
           <AccountMenu onSettings={onSettings} onConfirm={onAccountConfirm} onStatus={onAccountStatus} busy={busy} />

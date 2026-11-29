@@ -17,6 +17,7 @@ import {
   CircleHelp,
   ArrowRight,
   ArrowUpDown,
+  Layers,
   X,
   Route,
   Link2,
@@ -30,15 +31,39 @@ import { SafetyMessage } from "./safety-message";
 import { isLocalListener } from "./proxy-server.mjs";
 import { groupNodesByRegion } from "./proxy-region.mjs";
 import {
+  appliedRouteTestKey,
   emptyFormDefaults as emptyForm,
   emptyManualDefaults as emptyManual,
   isSourceFormDirty,
-  nextPickerHopAfterPick,
-  resolvePickerHop,
   setupGuideProgress,
-  singleNodeFromRoute,
-  swapTwoHopRoute,
+  visibleRouteTestResult,
 } from "./proxy-setup-guide.mjs";
+import {
+  MAX_RELAY_NODES,
+  RELAY_STRATEGY_FALLBACK,
+  RELAY_STRATEGY_URL_TEST,
+  bulkToggleNodesInRelayHop,
+  canSwapTwoHopRoute,
+  hasConfiguredRelays,
+  hopCandidateIDs,
+  hopsEqual,
+  isMultiNodeHop,
+  moveNodeInRelayHop,
+  nodeHop,
+  nodesClaimedByOtherHops,
+  relayHop,
+  reorderNodeInRelayHop,
+  restoreChainRoute,
+  sanitizeRelayHopAfterExitChange,
+  savedHopsFromProxy,
+  serializeHopsForAPI,
+  singleHopFromRoute,
+  singleNodeIDOfHop,
+  swapTwoHopRoute,
+  toggleNodeInRelayHop,
+  validateRouteHops,
+} from "./proxy-route.mjs";
+import { RelayHopField } from "./relay-hop-field";
 import { ProxyYAMLInput } from "./proxy-yaml-input";
 import { LocalConfigImport } from "./local-config-import";
 import { getClientContext } from "./client-context.mjs";
@@ -93,8 +118,8 @@ export function ProxySettings({ status, onApplied, onConfirm, onDirty, onSetupSt
     [rates, setRates] = useState({ up: 0, down: 0 });
   const [manual, setManual] = useState(emptyManual);
   const [routeDraft, setRouteDraft] = useState(null);
+  const [routeTest, setRouteTest] = useState(null);
   const [preferredMode, setPreferredMode] = useState(null);
-  const [pickerHop, setPickerHop] = useState(null);
   const [advancedOpen, setAdvancedOpen] = useState(false);
   const [hostRefresh, setHostRefresh] = useState(false);
   const [helpOpen, setHelpOpen] = useState(false);
@@ -107,9 +132,11 @@ export function ProxySettings({ status, onApplied, onConfirm, onDirty, onSetupSt
     applyBtnRef = useRef(null),
     mutating = useRef(false),
     delayReasons = useRef({}),
+    delayTargets = useRef({}),
     loading = useRef(false),
     latest = useRef(null),
     appliedFailure = useRef(null),
+    rememberedRelaysRef = useRef(null),
     measuring = useRef(false),
     portDirty = useRef(false);
   const reload = async () => {
@@ -226,7 +253,6 @@ export function ProxySettings({ status, onApplied, onConfirm, onDirty, onSetupSt
         setManual(emptyManual);
         if (action === "route" || action === "select") {
           setRouteDraft(null);
-          setPickerHop(null);
         }
         const importedSource =
           action === "import"
@@ -239,7 +265,7 @@ export function ProxySettings({ status, onApplied, onConfirm, onDirty, onSetupSt
           .filter((n) => !n.blocked_reason).length;
         const inChainIntent =
           preferredMode === "chain" ||
-          (routeDraft ?? (updated.route?.length ? updated.route : [updated.selected || ""])).length > 1;
+          (routeDraft ?? savedHopsFromProxy(updated)).length > 1;
         if (action === "import" && initializing && importedSource) {
           setTab("nodes");
           if (importedSource.skipped?.length) {
@@ -270,6 +296,7 @@ export function ProxySettings({ status, onApplied, onConfirm, onDirty, onSetupSt
           if (action === "import" && needsMigration) setTab("nodes");
         }
         setDelays({});
+        setRouteTest(null);
         if (action === "import-local") {
           setTab("nodes");
           setSearch("");
@@ -291,7 +318,7 @@ export function ProxySettings({ status, onApplied, onConfirm, onDirty, onSetupSt
       if (alive.current) setPending("");
     }
   };
-  const applyRoute = async (nodeIDs) => {
+  const applyRoute = async (nextHops) => {
     if (
       (!proxy.active && !needsMigration || Number(port) !== proxy.port) &&
       status.vm_running &&
@@ -302,7 +329,7 @@ export function ProxySettings({ status, onApplied, onConfirm, onDirty, onSetupSt
       }))
     )
       return;
-    mutate("route", { node_ids: nodeIDs, port: Number(port) });
+    mutate("route", { ...serializeHopsForAPI(nextHops), port: Number(port) });
   };
   const measure = async (ids) => {
     if (measuring.current) return;
@@ -321,6 +348,7 @@ export function ProxySettings({ status, onApplied, onConfirm, onDirty, onSetupSt
             try {
               const result = await api("/proxy/delay", { node_id: id });
               delete delayReasons.current[id];
+              delayTargets.current[id] = result.target;
               if (result.delay > 0) timings[id] = result.delay;
               if (alive.current)
                 setDelays((old) => ({ ...old, [id]: `${result.delay} ms` }));
@@ -339,6 +367,33 @@ export function ProxySettings({ status, onApplied, onConfirm, onDirty, onSetupSt
       if (ids.length > 1 && alive.current) {
         const best = Object.entries(timings).sort((a, b) => a[1] - b[1])[0];
         setFastest(best ? best[0] : "");
+      }
+    } finally {
+      measuring.current = false;
+      if (alive.current) setPending("");
+    }
+  };
+  const testAppliedRoute = async () => {
+    const targetID = proxy?.selected;
+    const key = appliedRouteTestKey(proxy, active);
+    if (!targetID || !key || measuring.current) return;
+    measuring.current = true;
+    setPending("route-test");
+    setError("");
+    setRouteTest(null);
+    try {
+      const result = await api("/proxy/delay", { node_id: targetID });
+      delete delayReasons.current[targetID];
+      delayTargets.current[targetID] = result.target;
+      if (alive.current) {
+        setDelays((old) => ({ ...old, [targetID]: `${result.delay} ms` }));
+        setRouteTest({ key, ok: true, delay: result.delay, error: "" });
+      }
+    } catch (e) {
+      delayReasons.current[targetID] = e.message;
+      if (alive.current) {
+        setDelays((old) => ({ ...old, [targetID]: "不可用 / 未载入" }));
+        setRouteTest({ key, ok: false, delay: 0, error: e.message });
       }
     } finally {
       measuring.current = false;
@@ -395,25 +450,37 @@ export function ProxySettings({ status, onApplied, onConfirm, onDirty, onSetupSt
     if (!nodeEdit.id || !nodeEdit.server.trim() || !Number.isInteger(port) || port < 1 || port > 65535) return;
     mutate("edit-node", { id: form.id, node_id: nodeEdit.id, server: nodeEdit.server.trim(), server_port: port });
   };
-  const savedRoute = proxy?.route?.length
-    ? proxy.route
-    : proxy?.selected
-      ? [proxy.selected]
-      : [""];
-  const route = routeDraft ?? savedRoute;
-  const routeChanged = JSON.stringify(route) !== JSON.stringify(savedRoute);
-  const allNodes = (proxy?.sources || []).flatMap((s) =>
+  const sources = proxy?.sources || [];
+  const savedHops = savedHopsFromProxy(proxy);
+  const savedRouteMeta = Array.isArray(proxy?.route_hops) ? proxy.route_hops : [];
+  const route = routeDraft ?? savedHops;
+  const routeChanged = !hopsEqual(route, savedHops);
+  const allNodes = sources.flatMap((s) =>
     s.nodes.map((n) => ({ ...n, source: s.name, sourceID: s.id })),
   );
   const selected = allNodes.find((n) => n.id === proxy?.selected);
   const usableNodes = allNodes.filter((node) => !node.blocked_reason);
   const usableIDs = new Set(usableNodes.map((n) => n.id));
-  const needsMigration = allNodes.some((node) => node.blocked_reason && savedRoute.includes(node.id));
+  const savedNodeIDs = new Set(
+    savedHops.flatMap((hop) =>
+      hop.kind === "node"
+        ? (hop.node_id ? [hop.node_id] : [])
+        : !hop.source_id
+          ? hop.node_ids
+          : [],
+    ),
+  );
+  const needsMigration = allNodes.some(
+    (node) => node.blocked_reason && (savedNodeIDs.has(node.id) || (proxy?.route || []).includes(node.id)),
+  );
   const active = Boolean(proxy?.active) && !needsMigration;
-  const routeValid =
-    route.every((id) => usableIDs.has(id)) &&
-    new Set(route).size === route.length;
-  const sourceDirty = initializing && isSourceFormDirty(form, mode, manual, proxy?.sources || []);
+  const routeTestKey = appliedRouteTestKey(proxy, active);
+  const canTestRoute = Boolean(routeTestKey) && !routeChanged;
+  const routeTestPending = pending === "route-test";
+  const activeRouteTest = visibleRouteTestResult(routeTest, routeTestKey, routeChanged);
+  const routeValidation = validateRouteHops(route, sources, usableIDs);
+  const routeValid = routeValidation.valid;
+  const sourceDirty = initializing && isSourceFormDirty(form, mode, manual, sources);
   const effectiveChain = route.length > 1 || (allNodes.length === 0 && preferredMode === "chain");
   const setupProgress = setupGuideProgress({
     usableNodeCount: usableNodes.length,
@@ -459,19 +526,19 @@ export function ProxySettings({ status, onApplied, onConfirm, onDirty, onSetupSt
   ]);
   // If the user selected chain mode before importing any nodes, keep them in
   // 2-hop relay + exit mode as soon as the first nodes arrive.
+  const firstSavedExitID = savedHops[0]?.kind === "node" ? savedHops[0].node_id : "";
   useEffect(() => {
     if (
       initializing &&
       preferredMode === "chain" &&
       allNodes.length > 0 &&
       routeDraft === null &&
-      savedRoute.length === 1 &&
+      savedHops.length === 1 &&
       !active
     ) {
-      setRouteDraft(["", savedRoute[0] || ""]);
-      setPickerHop(0);
+      setRouteDraft([relayHop(), nodeHop(firstSavedExitID)]);
     }
-  }, [initializing, preferredMode, allNodes.length, routeDraft, savedRoute.length, savedRoute[0], active]);
+  }, [initializing, preferredMode, allNodes.length, routeDraft, savedHops.length, firstSavedExitID, active]);
   useEffect(() => {
     const el = regionBarRef.current;
     if (!el) { setRegionsOverflow(false); return; }
@@ -486,37 +553,114 @@ export function ProxySettings({ status, onApplied, onConfirm, onDirty, onSetupSt
     return <div className="proxy-loading" role={error ? "alert" : "status"}>{error || tr("正在读取代理配置…")}</div>;
 
   const routeName = (id) => allNodes.find((n) => n.id === id)?.name || tr("待选择");
+  const sourceName = (id) => sources.find((s) => s.id === id)?.name || tr("待选择");
+  const strategyLabel = (strategy) =>
+    strategy === RELAY_STRATEGY_URL_TEST ? tr("最低延迟") : tr("断线顺延");
   const hopLabel = (index, total = route.length) =>
     index === total - 1
       ? tr("最终出口")
       : total > 2
         ? tr("中转节点 {0}", index + 1)
         : tr("中转节点");
-  const activePickerHop = resolvePickerHop(route, pickerHop, usableIDs);
-  const updateHop = (index, id) => {
-    const nextRoute = route.map((current, i) => (i === index ? id : current));
+  const liveActiveNodeForHop = (index, hop) => {
+    if (routeChanged || !active || !proxy.running || !isMultiNodeHop(hop)) return "";
+    const meta = savedRouteMeta[index];
+    return meta?.relay && meta.active_node_id ? meta.active_node_id : "";
+  };
+  const hopSummaryText = (hop, index, hopsList = route, includeLive = false) => {
+    if (!hop) return tr("待选择");
+    const singleID = singleNodeIDOfHop(hop);
+    if (singleID) return routeName(singleID);
+    if (hop.kind === "node") return tr("待选择");
+    const liveID = includeLive ? liveActiveNodeForHop(index, hop) : "";
+    const count = hopCandidateIDs(hop, hopsList, sources, usableIDs).length;
+    if (!hop.source_id && count === 0) return tr("待选择");
+    if (liveID) return routeName(liveID);
+    return hop.source_id ? sourceName(hop.source_id) : tr("中转组");
+  };
+  const hopIssueMessage = (code, index) => {
+    switch (code) {
+      case "missing-exit":
+      case "missing-relay-node":
+        return tr("请先选择{0}", hopLabel(index));
+      case "duplicate-node":
+        return tr("代理链不能重复使用同一个节点");
+      case "invalid-strategy":
+        return tr("自动切换中转策略无效，请选择故障转移或最低延迟");
+      case "duplicate-relay-source":
+        return tr("多跳代理链不能重复使用同一个中转来源");
+      case "removed-relay-source":
+        return tr("自动切换中转组引用的来源已被移除，请重新选择");
+      case "overlapping-relay":
+        return tr("多跳代理链的中转节点池存在重叠，请调整各跳范围");
+      case "too-many-source-nodes":
+        return tr("该来源可用节点超过 300 个，请改用自选节点缩小范围");
+      case "too-few-source-nodes":
+        return tr("自动切换中转组至少需要 2 个可用中转节点");
+      case "custom-contains-fixed":
+        return tr("自动切换中转组不能包含最终出口或其他固定跳节点");
+      case "custom-contains-removed":
+        return tr("中转组包含不可用或已移除的节点，请调整候选池");
+      case "too-many-custom-nodes":
+        return tr("自选节点池最多包含 300 个候选节点");
+      default:
+        return "";
+    }
+  };
+  const isChainMode = route.length > 1;
+  const updateExitHop = (id) => {
+    const exitIdx = route.length - 1;
+    let nextRoute = route.map((current, i) => (i === exitIdx ? nodeHop(id) : current));
+    nextRoute = sanitizeRelayHopAfterExitChange(nextRoute, id);
     setRouteDraft(nextRoute);
-    setPickerHop(nextPickerHopAfterPick(nextRoute, index, usableIDs));
+  };
+  const updateRelayHop = (index, updater) => {
+    const nextRoute = route.map((current, i) => {
+      if (i !== index) return current;
+      return typeof updater === "function" ? updater(current) : updater;
+    });
+    setRouteDraft(nextRoute);
+  };
+  const toggleRelayHopNode = (hopIndex, nodeID) => {
+    setRouteDraft(toggleNodeInRelayHop(route, hopIndex, nodeID, sources, usableIDs, MAX_RELAY_NODES));
   };
   const selectSingleMode = () => {
     setPreferredMode("single");
-    setPickerHop(null);
-    if (route.length > 1) setRouteDraft(singleNodeFromRoute(route));
+    if (route.length > 1) {
+      if (hasConfiguredRelays(route)) {
+        rememberedRelaysRef.current = route.slice(0, -1);
+      }
+      const next = singleHopFromRoute(route);
+      setRouteDraft(hopsEqual(next, savedHops) ? null : next);
+    }
   };
   const selectChainMode = () => {
     setPreferredMode("chain");
     if (allNodes.length > 0 && route.length === 1) {
-      const next = ["", route[0]];
-      setRouteDraft(next);
-      setPickerHop(0);
-    } else {
-      setPickerHop(null);
+      const remembered = rememberedRelaysRef.current
+        ?? (savedHops.length > 1 ? savedHops.slice(0, -1) : null);
+      const next = restoreChainRoute(route[0], remembered, sources, usableIDs);
+      setRouteDraft(hopsEqual(next, savedHops) ? null : next);
     }
   };
-  const focusHopForPicking = (index) => {
-    setPickerHop(index);
+  const scrollToNodeList = () => {
     nodeListSectionRef.current?.scrollIntoView?.({ behavior: "smooth", block: "nearest" });
   };
+  const savedActiveRelayIDs = new Set();
+  if (active && proxy.running) {
+    savedHops.forEach((hop, idx) => {
+      if (idx === savedHops.length - 1) return;
+      if (isMultiNodeHop(hop)) {
+        const liveID = savedRouteMeta[idx]?.active_node_id;
+        if (liveID) savedActiveRelayIDs.add(liveID);
+      }
+    });
+  }
+  const draftExitID = route.at(-1)?.kind === "node" ? route.at(-1).node_id : "";
+  const transitCandidateSets = route.slice(0, -1).map(
+    (hop) => new Set(hopCandidateIDs(hop, route, sources, usableIDs)),
+  );
+  const hop0Claimed = isChainMode ? nodesClaimedByOtherHops(route, 0, sources, usableIDs) : new Map();
   const baseNodes = allNodes.filter(
     (n) =>
       (!source || n.sourceID === source) &&
@@ -532,76 +676,157 @@ export function ProxySettings({ status, onApplied, onConfirm, onDirty, onSetupSt
   const showRegionBar = regionGroups.length > 1;
   const showGroupedList = !activeRegion && regionGroups.length > 1;
   const measurable = nodes.filter((node) => !node.blocked_reason);
-  const firstMissingHop = route.findIndex((id) => !usableIDs.has(id));
+  const firstMissingHop = routeValidation.firstInvalidHop;
+  const hop0EligibleVisible = isChainMode
+    ? nodes.filter((n) => !n.blocked_reason && !hop0Claimed.has(n.id))
+    : [];
+  const hop0AllVisibleSelected =
+    isChainMode &&
+    hop0EligibleVisible.length > 0 &&
+    hop0EligibleVisible.every((n) => transitCandidateSets[0].has(n.id));
+  const renderDelayButton = (n) => {
+    if (n.blocked_reason) return null;
+    const delayRaw = delays[n.id] || "";
+    const delayIsError = delayRaw === "不可用 / 未载入";
+    const delayLabel = delayRaw ? (delayIsError ? tr("不可用") : tr(delayRaw)) : tr("未测速");
+    const delayTitle = delayReasons.current[n.id]
+      ? localizeBackendMessage(delayReasons.current[n.id], tr)
+      : delayTargets.current[n.id] || tr("检测此节点到 www.gstatic.com 的 HTTP 往返延迟，通常不含建连开销，不代表网页首开耗时");
+    return (
+      <button
+        type="button"
+        className={`proxy-delay-btn${delayRaw ? (delayIsError ? " is-error" : " is-measured") : ""}`}
+        aria-label={tr("测速 {0}", n.name)}
+        title={proxy.running ? delayTitle : tr("环境启动并连接代理后检测网络延迟")}
+        disabled={busy || !proxy.running}
+        onClick={() => measure([n.id])}
+      >
+        <span className="proxy-delay-value">{delayLabel}</span>
+        <span className="proxy-delay-action" aria-hidden="true">
+          <Activity size={13} />
+          <span>{tr("测速")}</span>
+        </span>
+      </button>
+    );
+  };
   const renderNodeRow = (n) => {
-    const usedInOtherHopIndex = route.findIndex((hop, i) => i !== activePickerHop && hop === n.id);
-    const usedInOtherHop = usedInOtherHopIndex >= 0;
-    const isTargetSelected = !n.blocked_reason && n.id === route[activePickerHop];
-    const inRouteIndex = route.indexOf(n.id);
-    const isDraftExit = !n.blocked_reason && inRouteIndex === route.length - 1;
-    const isDraftTransit = !n.blocked_reason && inRouteIndex >= 0 && inRouteIndex < route.length - 1;
-    const isSaved = active && savedRoute.includes(n.id);
-    const roleBadge = isSaved && !routeChanged
-      ? { text: n.id === proxy.selected ? tr("当前出口") : tr("当前中转"), tone: n.id === proxy.selected ? "is-exit" : "is-relay" }
-      : isDraftExit
-        ? { text: isSaved && n.id === proxy.selected ? tr("当前出口") : tr("待应用出口"), tone: "is-exit" }
-        : isDraftTransit
-          ? { text: isSaved && n.id !== proxy.selected ? tr("当前中转") : tr("待应用中转"), tone: "is-relay" }
-          : isSaved
-            ? { text: n.id === proxy.selected ? tr("当前出口") : tr("当前中转"), tone: "is-saved" }
+    const isDraftExit = !n.blocked_reason && n.id === draftExitID;
+    const inAnyTransit = !n.blocked_reason && transitCandidateSets.some((set) => set.has(n.id));
+    const isLiveRelay = !routeChanged && active && proxy.running && savedActiveRelayIDs.has(n.id);
+    if (!isChainMode) {
+      const isSavedExit = active && n.id === proxy.selected;
+      const roleBadge = !routeChanged && isSavedExit
+        ? { text: tr("当前出口"), tone: "is-exit" }
+        : isDraftExit
+          ? { text: isSavedExit ? tr("当前出口") : tr("待应用出口"), tone: "is-exit" }
+          : isSavedExit
+            ? { text: tr("当前出口"), tone: "is-saved" }
             : null;
-    const disabledTitle = n.blocked_reason
-      ? localizeBackendMessage(n.blocked_reason, tr)
-      : usedInOtherHop
-        ? usedInOtherHopIndex === route.length - 1
-          ? tr("此节点已用作最终出口")
-          : tr("此节点已用作中转")
-        : route.length > 1
-          ? tr("点击选择{0}", hopLabel(activePickerHop))
-          : tr("选为最终出口，点击应用代理后生效");
+      const disabledTitle = n.blocked_reason
+        ? localizeBackendMessage(n.blocked_reason, tr)
+        : tr("选为最终出口，点击应用代理后生效");
+      return (
+        <div
+          className={`proxy-node ${isDraftExit ? "selected" : ""}`}
+          key={n.id}
+        >
+          <button
+            className="proxy-node-choice"
+            disabled={busy || Boolean(n.blocked_reason) || !proxy.core_available}
+            title={disabledTitle}
+            onClick={() => updateExitHop(n.id)}
+            aria-pressed={isDraftExit}
+            aria-label={tr("选择节点 {0}", n.name)}
+          >
+            <span className="proxy-radio">
+              {isDraftExit && <Check size={12} />}
+            </span>
+            <span>
+              <strong>{n.blocked_reason ? tr("{0}（需迁移）", n.name) : n.name}</strong>
+              <small>
+                {n.source} · {n.type.toUpperCase()}
+              </small>
+            </span>
+          </button>
+          {roleBadge && (
+            <span className={`proxy-node-role ${roleBadge.tone}`}>
+              {roleBadge.text}
+            </span>
+          )}
+          {renderDelayButton(n)}
+        </div>
+      );
+    }
+    const blockedReason = n.blocked_reason ? localizeBackendMessage(n.blocked_reason, tr) : "";
     return (
       <div
-        className={`proxy-node ${isTargetSelected ? "selected" : ""}${isDraftTransit ? " is-relay-node" : ""}`}
+        className={`proxy-node proxy-node--chain${isDraftExit ? " selected" : ""}${inAnyTransit ? " is-relay-node" : ""}`}
         key={n.id}
       >
-        <button
-          className="proxy-node-choice"
-          disabled={
-            busy || Boolean(n.blocked_reason) ||
-            !proxy.core_available ||
-            usedInOtherHop
-          }
-          title={disabledTitle}
-          onClick={() => updateHop(activePickerHop, n.id)}
-          aria-pressed={isTargetSelected}
-          aria-label={tr("选择节点 {0}", (n.name))}
-        >
-          <span className="proxy-radio">
-            {isTargetSelected && <Check size={12} />}
-          </span>
-          <span>
+        <div className="proxy-node-info">
+          <div className="proxy-node-title-line">
             <strong>{n.blocked_reason ? tr("{0}（需迁移）", n.name) : n.name}</strong>
-            <small>
-              {n.source} · {n.type.toUpperCase()}
-            </small>
-          </span>
-        </button>
-        {roleBadge && (
-          <span className={`proxy-node-role ${roleBadge.tone}`}>
-            {roleBadge.text}
-          </span>
-        )}
-        <span className="proxy-delay" title={n.blocked_reason ? undefined : (delayReasons.current[n.id] ? localizeBackendMessage(delayReasons.current[n.id], tr) : undefined)}>
-          {!n.blocked_reason && (delays[n.id] ? tr(delays[n.id]) : tr("未测速"))}
-        </span>
-        <button
-          aria-label={tr("测速 {0}", (n.name))}
-          title={tr("检测此节点到 www.gstatic.com 的 HTTP 往返延迟，通常不含建连开销，不代表网页首开耗时")}
-          disabled={busy || !proxy.running || Boolean(n.blocked_reason)}
-          onClick={() => measure([n.id])}
-        >
-          <Activity size={14} />
-        </button>
+            {isLiveRelay && (
+              <span className="proxy-node-live-pill">
+                <span className="proxy-relay-live-dot" aria-hidden="true" />
+                {tr("当前中转")}
+              </span>
+            )}
+          </div>
+          <small>
+            {n.source} · {n.type.toUpperCase()}
+          </small>
+        </div>
+        <div className="proxy-node-push-actions">
+          {transitCandidateSets.map((candSet, hopIdx) => {
+            const inThisHop = !n.blocked_reason && candSet.has(n.id);
+            const inOtherTransit = transitCandidateSets.some((other, j) => j !== hopIdx && other.has(n.id));
+            const atCap = !inThisHop && candSet.size >= MAX_RELAY_NODES;
+            const disabledPush =
+              busy || Boolean(n.blocked_reason) || !proxy.core_available || isDraftExit || inOtherTransit || atCap;
+            const pushTitle = blockedReason
+              || (isDraftExit ? tr("此节点已用作最终出口")
+                : inOtherTransit ? tr("此节点已用作其他中转")
+                  : atCap ? tr("自选节点池最多包含 300 个候选节点")
+                    : inThisHop ? tr("点击移出「{0}」", hopLabel(hopIdx))
+                      : tr("点击加入「{0}」", hopLabel(hopIdx)));
+            const btnText = transitCandidateSets.length === 1
+              ? tr("中转")
+              : tr("中转 {0}", hopIdx + 1);
+            return (
+              <button
+                key={hopIdx}
+                type="button"
+                className={`proxy-node-push-btn is-relay${inThisHop ? " is-active" : ""}`}
+                disabled={disabledPush}
+                aria-pressed={inThisHop}
+                aria-label={
+                  transitCandidateSets.length === 1
+                    ? inThisHop ? tr("移出中转 {0}", n.name) : tr("设为中转 {0}", n.name)
+                    : inThisHop ? tr("移出中转 {0} {1}", hopIdx + 1, n.name) : tr("设为中转 {0} {1}", hopIdx + 1, n.name)
+                }
+                title={pushTitle}
+                onClick={() => toggleRelayHopNode(hopIdx, n.id)}
+              >
+                {inThisHop ? <Check size={12} aria-hidden="true" /> : <Plus size={12} aria-hidden="true" />}
+                <span>{btnText}</span>
+              </button>
+            );
+          })}
+          <button
+            type="button"
+            className={`proxy-node-push-btn is-exit${isDraftExit ? " is-active" : ""}`}
+            disabled={busy || Boolean(n.blocked_reason) || !proxy.core_available}
+            aria-pressed={isDraftExit}
+            aria-label={tr("设为出口 {0}", n.name)}
+            title={blockedReason || (isDraftExit ? tr("当前最终出口") : tr("设为最终出口"))}
+            onClick={() => updateExitHop(n.id)}
+          >
+            {isDraftExit && <Check size={12} aria-hidden="true" />}
+            <span>{isDraftExit ? tr("出口") : tr("设为出口")}</span>
+          </button>
+        </div>
+        {renderDelayButton(n)}
       </div>
     );
   };
@@ -625,7 +850,7 @@ export function ProxySettings({ status, onApplied, onConfirm, onDirty, onSetupSt
         <strong>{tr("如何区分单节点与链式代理？")}</strong>
         <p>{tr("单节点适合能直接连上的海外节点；如果你的住宅 IP、家宽或独享节点需要通过机场或中转机才能连上，请选择「链式代理」：")}</p>
         <ul>
-          <li>{tr("第 1 跳（中转代理）：选本机能直接连上的节点（如机场订阅或 Clash 里的日常节点），负责把流量转发出去。")}</li>
+          <li>{tr("第 1 跳（中转代理）：选本机能直接连上的节点（如机场订阅或 Clash 里的日常节点），负责把流量转发出去。也可以切为「自动切换组」，中转断线时自动切到同组可用节点，最终出口 IP 始终不变。")}</li>
           <li>{tr("第 2 跳（最终出口）：选你想让 Claude 和目标网站看到的节点（如静态住宅 IP、独立 SOCKS5/HTTP/SSH 节点）。两个节点可以来自不同来源。")}</li>
         </ul>
       </div>
@@ -720,7 +945,7 @@ export function ProxySettings({ status, onApplied, onConfirm, onDirty, onSetupSt
               {setupProgress.routeDone
                 ? route.length > 1
                   ? tr("已选 {0} 跳", route.length)
-                  : routeName(route[0])
+                  : hopSummaryText(route[0], 0)
                 : effectiveChain
                   ? tr("中转代理 + 出口节点")
                   : tr("最终出口")}
@@ -811,7 +1036,7 @@ export function ProxySettings({ status, onApplied, onConfirm, onDirty, onSetupSt
             <ArrowRight size={12} />
             <span>{tr("目标网站")}</span>
           </div>
-          <p>{tr("住宅或家宽等出口无法直连时使用：第 1 跳选本机能连上的中转，第 2 跳选最终出口，网站只看到出口 IP。")}</p>
+          <p>{tr("住宅或家宽等出口无法直连时使用：第 1 跳选本机能连上的中转（支持自动切换组），第 2 跳锁定最终出口，网站只看到出口 IP。")}</p>
         </button>
       </div>
     </section>
@@ -907,10 +1132,12 @@ export function ProxySettings({ status, onApplied, onConfirm, onDirty, onSetupSt
               {needsMigration ? tr("代理链需要迁移") : selected ? tr("最终出口 · {0}", selected.name) : tr("尚未配置代理节点")}
             </strong>
             {needsMigration ? (
-              <span className="proxy-current-route">{savedRoute.map(routeName).join(" → ")}</span>
-            ) : savedRoute.length > 1 && (
               <span className="proxy-current-route">
-                {tr("当前链路：{0}", savedRoute.map(routeName).join(" → "))}
+                {savedHops.map((hop, i) => hopSummaryText(hop, i, savedHops, false)).join(" → ")}
+              </span>
+            ) : savedHops.length > 1 && (
+              <span className="proxy-current-route">
+                {tr("当前链路：{0}", savedHops.map((hop, i) => hopSummaryText(hop, i, savedHops, true)).join(" → "))}
               </span>
             )}
             <span>
@@ -1064,76 +1291,138 @@ export function ProxySettings({ status, onApplied, onConfirm, onDirty, onSetupSt
                 </div>
               )}
               <ol className="proxy-route-hops">
-                {route.map((id, index) => {
+                {route.map((hop, index) => {
                   const final = index === route.length - 1;
                   const label = hopLabel(index);
-                  const isActiveTarget = route.length > 1 && activePickerHop === index;
+                  const multiNode = !final && isMultiNodeHop(hop);
+                  const hopClaimed = nodesClaimedByOtherHops(route, index, sources, usableIDs);
+                  const hopIssue = hopIssueMessage(routeValidation.issuesByHop[index], index);
+                  const liveActiveID = liveActiveNodeForHop(index, hop);
+                  const usedOtherSources = new Set(
+                    route
+                      .filter((h, i) => i !== index && h.kind === "relay" && h.source_id)
+                      .map((h) => h.source_id),
+                  );
                   return (
                     <li
                       key={index}
-                      className={`proxy-route-hop ${final ? "is-exit" : "is-relay"}${isActiveTarget ? " is-target" : ""}`}
+                      className={`proxy-route-hop ${final ? "is-exit" : "is-relay"}`}
                     >
                       <span className="proxy-hop-number" aria-hidden="true">
                         {index + 1}
                       </span>
                       <div className="proxy-hop-control">
                         <div className="proxy-hop-label-row">
-                          <label htmlFor={`proxy-hop-${index}`}>{label}</label>
-                          <span className={`proxy-hop-role-tag ${final ? "is-exit" : "is-relay"}`}>
-                            {final ? tr("对外 IP") : tr("本机先连")}
-                          </span>
-                          {route.length > 1 && (
-                            <button
-                              type="button"
-                              className={`proxy-hop-pick-btn${isActiveTarget ? " is-active" : ""}`}
-                              disabled={busy}
-                              aria-pressed={isActiveTarget}
-                              onClick={() => focusHopForPicking(index)}
-                            >
-                              {isActiveTarget ? tr("正在从下方列表点选") : tr("从下方列表选")}
-                            </button>
+                          <label className="proxy-hop-label" htmlFor={`proxy-hop-${index}`}>{label}</label>
+                          {multiNode && (
+                            <div className="proxy-hop-strategy-pills" role="group" aria-label={tr("切换方式")}>
+                              <button
+                                type="button"
+                                aria-pressed={hop.strategy === RELAY_STRATEGY_FALLBACK}
+                                disabled={busy}
+                                title={tr("按顺序自动顺延，不影响最终出口 IP")}
+                                onClick={() =>
+                                  updateRelayHop(index, (cur) => ({ ...cur, strategy: RELAY_STRATEGY_FALLBACK }))
+                                }
+                              >
+                                {tr("断线顺延")}
+                              </button>
+                              <button
+                                type="button"
+                                aria-pressed={hop.strategy === RELAY_STRATEGY_URL_TEST}
+                                disabled={busy}
+                                title={tr("自动选最低延迟节点，不影响最终出口 IP")}
+                                onClick={() =>
+                                  updateRelayHop(index, (cur) => ({ ...cur, strategy: RELAY_STRATEGY_URL_TEST }))
+                                }
+                              >
+                                {tr("最低延迟")}
+                              </button>
+                            </div>
+                          )}
+                          {multiNode && Boolean(hop.source_id) && liveActiveID && (
+                            <span className="proxy-relay-live">
+                              <span className="proxy-relay-live-dot" aria-hidden="true" />
+                              <span>{routeName(liveActiveID)}</span>
+                            </span>
                           )}
                         </div>
-                        <InlineSelect
-                          inline
-                          id={`proxy-hop-${index}`}
-                          aria-label={label}
-                          value={id}
-                          disabled={busy}
-                          onValueChange={(next) => updateHop(index, next)}
-                        >
-                          <option value="" disabled>
-                            {tr("请选择{0}", label)}
-                          </option>
-                          {Boolean(id) &&
-                            !allNodes.some((n) => n.id === id) && (
-                              <option value={id} disabled>
-                                {tr("节点已被移除，请重新选择")}
+                        {final ? (
+                          <>
+                            <InlineSelect
+                              inline
+                              id={`proxy-hop-${index}`}
+                              aria-label={label}
+                              value={hop.node_id}
+                              disabled={busy}
+                              onValueChange={(next) => updateExitHop(next)}
+                            >
+                              <option value="" disabled>
+                                {tr("请选择{0}", label)}
                               </option>
-                            )}
-                          {proxy.sources.map((src) => (
-                            <optgroup key={src.id} label={src.name}>
-                              {src.nodes.map((n) => (
-                                <option
-                                  key={n.id}
-                                  value={n.id}
-                                  disabled={Boolean(n.blocked_reason) || route.some(
-                                    (hop, i) => i !== index && hop === n.id,
-                                  )}
-                                >
-                                  {n.blocked_reason ? tr("{0}（需迁移）", n.name) : n.name}
-                                </option>
+                              {Boolean(hop.node_id) &&
+                                !allNodes.some((n) => n.id === hop.node_id) && (
+                                  <option value={hop.node_id} disabled>
+                                    {tr("节点已被移除，请重新选择")}
+                                  </option>
+                                )}
+                              {proxy.sources.map((src) => (
+                                <optgroup key={src.id} label={src.name}>
+                                  {src.nodes.map((n) => (
+                                    <option
+                                      key={n.id}
+                                      value={n.id}
+                                      disabled={Boolean(n.blocked_reason) || hopClaimed.has(n.id)}
+                                    >
+                                      {n.blocked_reason ? tr("{0}（需迁移）", n.name) : n.name}
+                                    </option>
+                                  ))}
+                                </optgroup>
                               ))}
-                            </optgroup>
-                          ))}
-                        </InlineSelect>
-                        <small>
-                          {final
-                            ? tr("目标网站和 Claude 看到此节点的出口 IP 与地区")
-                            : index === 0
-                              ? tr("本机先连这里（建议选低延迟、可直连的机场或中转节点），再转发给下一跳")
-                              : tr("经上一跳中转后再转发至下一跳")}
-                        </small>
+                            </InlineSelect>
+                            <small>
+                              {tr("目标网站和 Claude 看到此节点的出口 IP 与地区")}
+                            </small>
+                          </>
+                        ) : (
+                          <>
+                            <RelayHopField
+                              id={`proxy-hop-${index}`}
+                              label={label}
+                              hop={hop}
+                              hopIndex={index}
+                              route={route}
+                              sources={sources}
+                              usableIDs={usableIDs}
+                              claimedNodes={hopClaimed}
+                              usedOtherSources={usedOtherSources}
+                              liveActiveID={liveActiveID}
+                              routeName={routeName}
+                              sourceName={sourceName}
+                              disabled={busy}
+                              onSelectSource={(srcID) =>
+                                updateRelayHop(index, (cur) =>
+                                  relayHop({ strategy: cur.strategy, source_id: srcID }),
+                                )
+                              }
+                              onToggleNode={(nid) => toggleRelayHopNode(index, nid)}
+                              onMoveNode={(nid, delta) =>
+                                setRouteDraft(moveNodeInRelayHop(route, index, nid, delta))
+                              }
+                              onReorderNode={(fromID, toID) =>
+                                setRouteDraft(reorderNodeInRelayHop(route, index, fromID, toID))
+                              }
+                              onClear={() =>
+                                updateRelayHop(index, (cur) =>
+                                  relayHop({ strategy: cur.strategy, source_id: "", node_ids: [] }),
+                                )
+                              }
+                            />
+                            {hopIssue && routeValidation.issuesByHop[index] !== "missing-relay-node" && (
+                              <p className="proxy-relay-issue" role="status">{hopIssue}</p>
+                            )}
+                          </>
+                        )}
                       </div>
                       {!final && (
                         <button
@@ -1144,8 +1433,10 @@ export function ProxySettings({ status, onApplied, onConfirm, onDirty, onSetupSt
                           title={tr("移除{0}", (label))}
                           onClick={() => {
                             const next = route.filter((_, i) => i !== index);
-                            setRouteDraft(next);
-                            setPickerHop(null);
+                            if (next.length === 1) {
+                              rememberedRelaysRef.current = [];
+                            }
+                            setRouteDraft(hopsEqual(next, savedHops) ? null : next);
                           }}
                         >
                           <X size={15} />
@@ -1163,22 +1454,20 @@ export function ProxySettings({ status, onApplied, onConfirm, onDirty, onSetupSt
                       className="proxy-route-add"
                       disabled={busy || route.length >= usableNodes.length}
                       onClick={() => {
-                        const next = [...route.slice(0, -1), "", route.at(-1)];
+                        const next = [...route.slice(0, -1), relayHop(), route.at(-1)];
                         setRouteDraft(next);
-                        setPickerHop(next.length - 2);
                       }}
                     >
                       <Plus size={14} />
                       {tr("添加中转")}
                     </button>
                   )}
-                  {route.length === 2 && (route[0] || route[1]) && (
+                  {canSwapTwoHopRoute(route) && (
                     <button
                       type="button"
                       disabled={busy}
                       onClick={() => {
                         setRouteDraft(swapTwoHopRoute(route));
-                        setPickerHop(null);
                       }}
                     >
                       <ArrowUpDown size={14} />
@@ -1200,24 +1489,35 @@ export function ProxySettings({ status, onApplied, onConfirm, onDirty, onSetupSt
               <div className={`proxy-route-preview${routeValid ? " is-complete" : " is-incomplete"}`} aria-label={tr("待应用链路")}>
                 <Route size={15} aria-hidden="true" />
                 <span className="proxy-flow-endpoint">Cage</span>
-                {route.map((id, index) => {
+                {route.map((hop, index) => {
                   const final = index === route.length - 1;
-                  const filled = usableIDs.has(id);
-                  const roleShort = final ? tr("出口") : tr("中转");
+                  const hopOK = !routeValidation.issuesByHop[index];
+                  const multiNode = !final && isMultiNodeHop(hop);
+                  const singleID = singleNodeIDOfHop(hop);
+                  const roleShort = final ? tr("出口") : multiNode ? tr("中转组") : tr("中转");
+                  const liveID = liveActiveNodeForHop(index, hop);
+                  const chipText = singleID
+                    ? routeName(singleID)
+                    : liveID
+                      ? routeName(liveID)
+                      : hop.source_id
+                        ? sourceName(hop.source_id)
+                        : strategyLabel(hop.strategy);
                   return (
                     <React.Fragment key={index}>
                       <ArrowRight size={13} className="proxy-flow-arrow" aria-hidden="true" />
-                      {filled ? (
-                        <span className={`proxy-flow-chip ${final ? "is-exit" : "is-relay"}`}>
+                      {hopOK ? (
+                        <span className={`proxy-flow-chip ${final ? "is-exit" : multiNode ? "is-relay-group" : "is-relay"}`}>
+                          {multiNode && <Layers size={11} aria-hidden="true" />}
                           {route.length > 1 && <em>{roleShort}</em>}
-                          <strong>{routeName(id)}</strong>
+                          <strong>{chipText}</strong>
                         </span>
                       ) : (
                         <button
                           type="button"
                           className={`proxy-flow-chip is-empty ${final ? "is-exit" : "is-relay"}`}
                           disabled={busy}
-                          onClick={() => focusHopForPicking(index)}
+                          onClick={scrollToNodeList}
                         >
                           {tr("点击选择{0}", hopLabel(index))}
                         </button>
@@ -1229,14 +1529,35 @@ export function ProxySettings({ status, onApplied, onConfirm, onDirty, onSetupSt
                 <span className="proxy-flow-endpoint">{tr("目标网站")}</span>
               </div>
               <div className="proxy-route-actions">
-                <span aria-live="polite">
+                <span
+                  aria-live="polite"
+                  className={
+                    routeTestPending
+                      ? "proxy-route-status"
+                      : activeRouteTest
+                        ? `proxy-route-status ${activeRouteTest.ok ? "is-ok" : "is-error"}`
+                        : "proxy-route-status"
+                  }
+                >
                   {!routeValid && firstMissingHop >= 0
-                    ? tr("请先选择{0}", hopLabel(firstMissingHop))
+                    ? hopIssueMessage(routeValidation.issuesByHop[firstMissingHop], firstMissingHop) ||
+                      tr("请先选择{0}", hopLabel(firstMissingHop))
                     : routeChanged
                       ? tr("有未应用的代理修改")
-                      : active
-                        ? tr("当前配置已应用")
-                        : tr("选择完成后应用代理")}
+                      : routeTestPending
+                        ? tr("正在测速当前链路…")
+                        : activeRouteTest
+                          ? activeRouteTest.ok
+                            ? (
+                              <>
+                                <span className="proxy-route-status-dot" aria-hidden="true" />
+                                {tr("链路可用 · {0} ms", activeRouteTest.delay)}
+                              </>
+                            )
+                            : tr("链路测速失败")
+                          : active
+                            ? tr("当前配置已应用")
+                            : tr("选择完成后应用代理")}
                 </span>
                 <div>
                   {routeDraft !== null && (
@@ -1245,10 +1566,24 @@ export function ProxySettings({ status, onApplied, onConfirm, onDirty, onSetupSt
                       disabled={busy}
                       onClick={() => {
                         setRouteDraft(null);
-                        setPickerHop(null);
                       }}
                     >
                       {tr("撤销修改")}
+                    </button>
+                  )}
+                  {canTestRoute && (
+                    <button
+                      type="button"
+                      disabled={busy}
+                      title={tr("经当前已应用的代理链路测速，检查链路是否可用")}
+                      onClick={testAppliedRoute}
+                    >
+                      {routeTestPending ? (
+                        <LoaderCircle size={14} className="spin" />
+                      ) : (
+                        <Activity size={14} />
+                      )}
+                      {routeTestPending ? tr("测速中…") : tr("链路测速")}
                     </button>
                   )}
                   <button
@@ -1269,6 +1604,11 @@ export function ProxySettings({ status, onApplied, onConfirm, onDirty, onSetupSt
                   </button>
                 </div>
               </div>
+              {activeRouteTest && !activeRouteTest.ok && (
+                <p role="alert" className="proxy-source-error">
+                  <SafetyMessage message={activeRouteTest.error} />
+                </p>
+              )}
               {proxy.route_error && !needsMigration && (
                 <p role="alert" className="proxy-source-error">
                   <SafetyMessage message={proxy.route_error} />
@@ -1292,32 +1632,6 @@ export function ProxySettings({ status, onApplied, onConfirm, onDirty, onSetupSt
                 <Plus size={14} />
                 {tr("添加来源")}
               </button>
-            </div>
-          )}
-          {allNodes.length > 0 && route.length > 1 && (
-            <div className="proxy-pick-bar" role="group" aria-label={tr("当前点击下方节点将填入：")}>
-              <span className="proxy-pick-bar-label">{tr("当前点击下方节点将填入：")}</span>
-              <div className="proxy-pick-bar-pills">
-                {route.map((id, index) => {
-                  const final = index === route.length - 1;
-                  const filled = usableIDs.has(id);
-                  const selectedSlot = activePickerHop === index;
-                  return (
-                    <button
-                      key={index}
-                      type="button"
-                      className={`proxy-pick-pill ${final ? "is-exit" : "is-relay"}`}
-                      aria-pressed={selectedSlot}
-                      disabled={busy}
-                      onClick={() => setPickerHop(index)}
-                    >
-                      <span className="proxy-pick-pill-num">{index + 1}</span>
-                      <strong>{hopLabel(index)}</strong>
-                      <small>{filled ? routeName(id) : tr("未选")}</small>
-                    </button>
-                  );
-                })}
-              </div>
             </div>
           )}
           {allNodes.length > 0 && (
@@ -1353,11 +1667,35 @@ export function ProxySettings({ status, onApplied, onConfirm, onDirty, onSetupSt
                 <Activity size={14} />
                 {tr("测速")}
               </button>
-              {fastest && fastest !== route.at(-1) && allNodes.some((n) => n.id === fastest) && (
+              {isChainMode && (search || source || activeRegion) && hop0EligibleVisible.length > 0 && (
+                <button
+                  type="button"
+                  disabled={busy || !proxy.core_available}
+                  onClick={() =>
+                    setRouteDraft(
+                      bulkToggleNodesInRelayHop(
+                        route,
+                        0,
+                        hop0EligibleVisible.map((n) => n.id),
+                        !hop0AllVisibleSelected,
+                        sources,
+                        usableIDs,
+                        MAX_RELAY_NODES,
+                      ),
+                    )
+                  }
+                >
+                  {hop0AllVisibleSelected ? <Check size={14} /> : <Plus size={14} />}
+                  {transitCandidateSets.length === 1
+                    ? hop0AllVisibleSelected ? tr("移出中转") : tr("全选当前为中转")
+                    : hop0AllVisibleSelected ? tr("移出中转 1") : tr("全选当前为中转 1")}
+                </button>
+              )}
+              {fastest && fastest !== draftExitID && allNodes.some((n) => n.id === fastest) && (
                 <button
                   disabled={busy}
                   title={tr("把测速最快的节点设为待应用的出口；点击「应用代理」后才会切换并重新检查网络")}
-                  onClick={() => updateHop(route.length - 1, fastest)}
+                  onClick={() => updateExitHop(fastest)}
                 >
                   <Check size={14} />
                   {tr("选用最快：{0}", routeName(fastest))}
@@ -1481,24 +1819,57 @@ export function ProxySettings({ status, onApplied, onConfirm, onDirty, onSetupSt
               {showGroupedList ? (
                 regionGroups.map((group) => {
                   const collapsed = Boolean(collapsedRegions[group.code]);
+                  const regionEligible = isChainMode
+                    ? group.nodes.filter((n) => !n.blocked_reason && !hop0Claimed.has(n.id))
+                    : [];
+                  const regionAllSelected =
+                    isChainMode &&
+                    regionEligible.length > 0 &&
+                    regionEligible.every((n) => transitCandidateSets[0].has(n.id));
                   return (
                     <div className="proxy-region-group" key={group.code}>
-                      <button
-                        type="button"
-                        className="proxy-region-group-header"
-                        aria-expanded={!collapsed}
-                        onClick={() =>
-                          setCollapsedRegions((prev) => ({
-                            ...prev,
-                            [group.code]: !prev[group.code],
-                          }))
-                        }
-                      >
-                        {group.flag && <span className="proxy-region-flag" aria-hidden="true">{group.flag}</span>}
-                        <strong>{group.label}</strong>
-                        <span className="proxy-region-count">{group.nodes.length}</span>
-                        <ChevronDown size={14} className={`proxy-region-chevron ${collapsed ? "collapsed" : ""}`} />
-                      </button>
+                      <div className="proxy-region-group-bar">
+                        <button
+                          type="button"
+                          className="proxy-region-group-header"
+                          aria-expanded={!collapsed}
+                          onClick={() =>
+                            setCollapsedRegions((prev) => ({
+                              ...prev,
+                              [group.code]: !prev[group.code],
+                            }))
+                          }
+                        >
+                          {group.flag && <span className="proxy-region-flag" aria-hidden="true">{group.flag}</span>}
+                          <strong>{group.label}</strong>
+                          <span className="proxy-region-count">{group.nodes.length}</span>
+                          <ChevronDown size={14} className={`proxy-region-chevron ${collapsed ? "collapsed" : ""}`} />
+                        </button>
+                        {isChainMode && regionEligible.length > 0 && (
+                          <button
+                            type="button"
+                            className={`proxy-region-select-btn${regionAllSelected ? " is-selected" : ""}`}
+                            disabled={busy || !proxy.core_available}
+                            onClick={() =>
+                              setRouteDraft(
+                                bulkToggleNodesInRelayHop(
+                                  route,
+                                  0,
+                                  regionEligible.map((n) => n.id),
+                                  !regionAllSelected,
+                                  sources,
+                                  usableIDs,
+                                  MAX_RELAY_NODES,
+                                ),
+                              )
+                            }
+                          >
+                            {transitCandidateSets.length === 1
+                              ? regionAllSelected ? tr("移出中转") : tr("全选为中转")
+                              : regionAllSelected ? tr("移出中转 1") : tr("全选为中转 1")}
+                          </button>
+                        )}
+                      </div>
                       {!collapsed && group.nodes.map(renderNodeRow)}
                     </div>
                   );
