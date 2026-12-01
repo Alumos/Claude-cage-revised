@@ -169,7 +169,7 @@ jobs:
             node scripts/check-script-syntax.mjs
             node scripts/check-version.mjs
             node scripts/check-fork-customizations.mjs
-            node --test scripts/build-meowx-core.test.mjs scripts/merge-locales.test.mjs scripts/check-fork-customizations.test.mjs ui/src/interface-language.test.mjs ui/src/debian-mirrors.test.mjs
+            node --test scripts/build-meowx-core.test.mjs scripts/proxy-core.test.mjs scripts/merge-locales.test.mjs scripts/check-fork-customizations.test.mjs ui/src/interface-language.test.mjs ui/src/debian-mirrors.test.mjs
           } >"$guardrail_log" 2>&1; then
             cat "$guardrail_log" >&2 || true
             printf 'outcome=guardrail_failed\n' >> "$GITHUB_OUTPUT"
@@ -195,7 +195,7 @@ jobs:
           git push --force origin "${candidate_sha}:refs/heads/auto-sync/candidate"
 
           app_version="$(tr -d '\r\n' < VERSION)"
-          core_version="$(sed -n 's/^version=//p' scripts/fetch-proxy-core.sh)"
+          core_version="$(node scripts/proxy-core.mjs get version)"
           if ! git ls-remote --tags origin "refs/tags/v${app_version}" | grep -q .; then
             release_tag="v${app_version}"
             is_prerelease='false'
@@ -430,12 +430,15 @@ jobs:
               --notes-file "$notes_file"
           fi
 
-          open_issues="$(gh issue list --repo "$REPO" --state open --search '[auto-sync] in:title' --json number --jq '.[].number' || true)"
-          while IFS= read -r issue_num; do
-            [[ -n "$issue_num" ]] || continue
-            gh issue close "$issue_num" --repo "$REPO" \
-              --comment "Auto-sync recovered and succeeded in run #${RUN_ID} (merged ${UPSTREAM_LABEL}, pushed ${CANDIDATE_SHA:0:8})." || true
-          done <<< "$open_issues"
+          has_issues="$(gh api "repos/${REPO}" --jq '.has_issues' 2>/dev/null || echo 'false')"
+          if [[ "$has_issues" == 'true' ]]; then
+            open_issues="$(gh issue list --repo "$REPO" --state open --search '[auto-sync] in:title' --json number --jq '.[].number' || true)"
+            while IFS= read -r issue_num; do
+              [[ -n "$issue_num" ]] || continue
+              gh issue close "$issue_num" --repo "$REPO" \
+                --comment "Auto-sync recovered and succeeded in run #${RUN_ID} (merged ${UPSTREAM_LABEL}, pushed ${CANDIDATE_SHA:0:8})." || true
+            done <<< "$open_issues"
+          fi
 
   notify:
     needs:
@@ -504,10 +507,18 @@ jobs:
           - 若为 \`workflow_permission_needed\`：上游修改了 \`.github/workflows/*\`。可在仓库 Settings → Secrets and variables → Actions 中添加拥有 \`repo\` 与 \`workflow\` 权限的 \`UPSTREAM_SYNC_PAT\`，或在本地完成本次合并。
           EOF
 
-          existing="$(gh issue list --repo "$REPO" --state open --search '[auto-sync] in:title' --json number --jq '.[0].number // empty' || true)"
-          if [[ -n "$existing" ]]; then
-            gh issue edit "$existing" --repo "$REPO" --title "$title" --body-file "$body_file"
-            gh issue comment "$existing" --repo "$REPO" --body "最新一次自动同步检查仍需处理（${RUN_URL}）。"
+          cat "$body_file" >> "$GITHUB_STEP_SUMMARY"
+
+          has_issues="$(gh api "repos/${REPO}" --jq '.has_issues' 2>/dev/null || echo 'false')"
+          if [[ "$has_issues" == 'true' ]]; then
+            existing="$(gh issue list --repo "$REPO" --state open --search '[auto-sync] in:title' --json number --jq '.[0].number // empty' || true)"
+            if [[ -n "$existing" ]]; then
+              gh issue edit "$existing" --repo "$REPO" --title "$title" --body-file "$body_file"
+              gh issue comment "$existing" --repo "$REPO" --body "最新一次自动同步检查仍需处理（${RUN_URL}）。"
+            else
+              gh issue create --repo "$REPO" --title "$title" --body-file "$body_file"
+            fi
           else
-            gh issue create --repo "$REPO" --title "$title" --body-file "$body_file"
+            echo 'Repository issues are disabled; sync block report was written to Job Summary.'
           fi
+          exit 1

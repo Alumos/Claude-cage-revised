@@ -12,6 +12,7 @@ const REQUIRED_FIXTURE_FILES = [
   "scripts/build-windows.ps1",
   "scripts/bundle-cloud-kit.mjs",
   "scripts/build-meowx-core.mjs",
+  "packaging/proxy-core.json",
   "packaging/linux/dependencies.json",
   "packaging/windows/dependencies.json",
   "internal/managedproxy/import.go",

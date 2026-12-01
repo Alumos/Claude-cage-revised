@@ -51,14 +51,19 @@ test('the platform manifests carry the pinned release', () => {
 });
 
 test('subscriptions are fetched as the bundled core version', () => {
+  const pin = readPin();
   const source = readFileSync(new URL('internal/managedproxy/fetch.go', root), 'utf8');
-  const agent = source.match(/^const subscriptionUserAgent = "([^"]+)"$/m)?.[1];
-  assert.equal(agent, `clash.meta/${readPin().version}`);
+  const agent = source.match(/^\s*(?:const\s+)?subscriptionUserAgent\s*=\s*"([^"]+)"/m)?.[1];
+  if (pin.builtFromSource) {
+    assert.ok(agent?.includes(`MeowX/${pin.version.slice(1)}`), `unexpected MeowX UA: ${agent}`);
+  } else {
+    assert.equal(agent, `clash.meta/${pin.version}`);
+  }
 });
 
 test('build scripts and workflows read the version from the pin', () => {
   const version = readPin().version.slice(1);
-  const copies = new Set(['packaging/proxy-core.json', 'packaging/linux/dependencies.json', 'packaging/windows/dependencies.json']);
+  const copies = new Set(['packaging/proxy-core.json', 'packaging/linux/dependencies.json', 'packaging/windows/dependencies.json', 'scripts/meowx-core.json']);
   const files = execFileSync('git', ['ls-files', '-z', 'scripts', 'packaging', '.github', 'deploy', 'Makefile'], { cwd: root, encoding: 'utf8' })
     .split('\0').filter(file => file && !copies.has(file) && !/\.test\.[a-z]+$/.test(file));
   const repeated = files.filter(file => readFileSync(new URL(file, root), 'utf8').includes(version));

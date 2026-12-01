@@ -13,16 +13,18 @@ import {
   loadCoreSpec,
   renderNotice,
 } from "./build-meowx-core.mjs";
+import { readPin } from "./proxy-core.mjs";
 
 const spec = loadCoreSpec();
 
 test("meowx-core pin stays synchronized across macOS, Linux and Windows manifests", async () => {
-  const macScript = await readFile(new URL("./fetch-proxy-core.sh", import.meta.url), "utf8");
-  const macVersion = macScript.match(/^version=(v[\d.]+)$/m)?.[1];
+  const pin = readPin();
   const linuxDeps = JSON.parse(await readFile(new URL("../packaging/linux/dependencies.json", import.meta.url), "utf8"));
   const windowsDeps = JSON.parse(await readFile(new URL("../packaging/windows/dependencies.json", import.meta.url), "utf8"));
 
-  assert.equal(macVersion, spec.version);
+  assert.equal(pin.version, spec.version);
+  assert.equal(pin.repository, spec.repo);
+  assert.equal(pin.source.sha256, spec.sourceSha256);
   assert.equal(linuxDeps.mihomo.version, spec.version);
   assert.equal(linuxDeps.mihomoSource.file, spec.sourceFile);
   assert.equal(linuxDeps.mihomoSource.url, spec.sourceURL);

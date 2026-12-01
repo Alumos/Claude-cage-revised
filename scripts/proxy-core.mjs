@@ -38,6 +38,7 @@ export function resolvePin(pin) {
   return {
     version,
     repository,
+    builtFromSource: Boolean(pin.builtFromSource),
     assets,
     source: {
       file: `mihomo-${version}-source.tar.gz`,
@@ -56,9 +57,21 @@ export const readPin = () => resolvePin(readJSON(new URL("packaging/proxy-core.j
 // The entries each platform manifest carries, in the shape its build scripts
 // already read.
 export function manifestEntries(pin) {
-  const { version, source } = pin;
+  const { version, source, builtFromSource } = pin;
   const linux = pin.assets["linux-amd64"];
   const windows = pin.assets["windows-amd64"];
+  if (builtFromSource) {
+    return {
+      linux: {
+        mihomo: { version, file: linux.file, builtFromSource: true, source: source.url },
+        mihomoSource: { file: source.file, url: source.url, sha256: source.sha256 },
+      },
+      windows: {
+        mihomo: { version, file: windows.file, builtFromSource: true, source: source.url },
+        mihomoSource: { version, file: source.file, url: source.url, algorithm: "SHA256", hash: source.sha256 },
+      },
+    };
+  }
   return {
     linux: {
       mihomo: { version, file: linux.file, url: linux.url, sha256: linux.sha256 },

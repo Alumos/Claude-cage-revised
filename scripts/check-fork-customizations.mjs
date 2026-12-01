@@ -69,6 +69,7 @@ export function verifyForkCustomizations(root = process.cwd()) {
     assertIncludes(failures, root, scriptFile, ["build-meowx-core.mjs"], "meowx-build");
   }
   assertIncludes(failures, root, "scripts/bundle-cloud-kit.mjs", ["buildMeowxCore", "build-meowx-core.mjs"], "meowx-cloud");
+  assertIncludes(failures, root, "packaging/proxy-core.json", ['"repository": "https://github.com/mmwx-group/meowx-core"', '"builtFromSource": true'], "meowx-proxy-core-pin");
   assertIncludes(failures, root, "packaging/linux/dependencies.json", ["mmwx-group/meowx-core"], "meowx-linux-deps");
   assertIncludes(failures, root, "packaging/windows/dependencies.json", ["mmwx-group/meowx-core"], "meowx-win-deps");
   assertIncludes(failures, root, "scripts/build-meowx-core.mjs", ["GOAMD64", "CGO_ENABLED"], "meowx-builder");
