@@ -14,8 +14,8 @@ import (
 	"strings"
 	"time"
 
+	"github.com/Lee-xeo/Claude-Cage/internal/hostproxy"
 	"github.com/miekg/dns"
-	"github.com/sylvinus/agent-vm/internal/hostproxy"
 	"go.yaml.in/yaml/v3"
 )
 

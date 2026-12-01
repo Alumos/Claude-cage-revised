@@ -85,7 +85,7 @@ xcrun stapler validate "$release/$artifact"
 spctl --assess --type open --context context:primary-signature --verbose=2 "$release/$artifact"
 
 # Distribute the corresponding MeowX core source beside its executable.
-core_version="$(sed -n 's/^version=//p' scripts/fetch-proxy-core.sh)"
+core_version="$(node scripts/proxy-core.mjs get version)"
 core_source="mihomo-$core_version-source.tar.gz"
 node scripts/build-meowx-core.mjs --prefetch-source-only --cache-dir "$release"
 tar -tzf "$release/$core_source" > /dev/null

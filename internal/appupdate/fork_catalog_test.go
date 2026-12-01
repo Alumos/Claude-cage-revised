@@ -5,7 +5,7 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/sylvinus/agent-vm/internal/appupdate/catalog"
+	"github.com/Lee-xeo/Claude-Cage/internal/appupdate/catalog"
 )
 
 func TestForkCatalogTargetsRevisedRepoAndAdhocUnsignedAssets(t *testing.T) {

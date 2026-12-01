@@ -1,7 +1,6 @@
 #!/usr/bin/env bash
 set -euo pipefail
 cd "$(dirname "$0")/.."
-version=v0.5.4
 case "${CAGE_CORE_ARCH:-$(uname -m)}" in
   arm64) arch=arm64 ;;
   x86_64|amd64) arch=amd64 ;;
