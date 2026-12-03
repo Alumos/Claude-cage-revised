@@ -50,8 +50,12 @@ export function InitializationGate({ children }) {
     let live = true;
     setError("");
     (async () => {
-      const next = await setupApi("/environment/initialization");
-      if (next.required && !next.tracked && !next.started) await setupApi("/environment/initialization", { action: "begin" });
+      let next = await setupApi("/environment/initialization");
+      if (next.required && !next.tracked && !next.started) {
+        await setupApi("/environment/initialization", { action: "begin" });
+        // An Agent may have started while begin was in flight.
+        next = await setupApi("/environment/initialization");
+      }
       if (live) setState(next);
     })().catch(error => { if (live) setError(error.message); });
     return () => { live = false; };
@@ -250,7 +254,9 @@ function Initialization({ initial, onComplete }) {
     await run(async () => {
       const directory = storage.directory.trim();
       if (directory !== storage.location.directory) {
-        const accepted = await setupApi("/environment/storage", { directory, previous: storage.location.directory, migrate: false });
+        const accepted = await setupApi("/environment/storage", {
+          directory, previous: storage.location.directory, migrate: false, missing: Boolean(storage.location.missing),
+        });
         let job;
         do {
           await new Promise(resolve => setTimeout(resolve, 300));
@@ -327,7 +333,7 @@ function Initialization({ initial, onComplete }) {
         {error && <p className="initialization-notice" role="alert"><SafetyMessage message={error} /></p>}
         <footer className="initialization-actions">
           {step === "system" ? <span /> : <button className="text-button" disabled={busy} onClick={back}><ChevronLeft size={16} />{tr("上一步")}</button>}
-          {step === "system" && <button className="primary" disabled={busy || !storage?.directory.trim() || choice === undefined || !validGuestChoice(choice) || Boolean(connectionError)} onClick={nextFromSystem}>{submitting && <LoaderCircle size={16} className="spin" />}{tr("下一步：配置代理")}</button>}
+          {step === "system" && <button className="primary" disabled={busy || !storage?.directory.trim() || (storage.location.missing && storage.directory.trim() === storage.location.directory) || choice === undefined || !validGuestChoice(choice) || Boolean(connectionError)} onClick={nextFromSystem}>{submitting && <LoaderCircle size={16} className="spin" />}{tr("下一步：配置代理")}</button>}
           {step === "proxy" && (
             <div className="initialization-proxy-cta">
               {proxyFooterHint && (

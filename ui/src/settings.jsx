@@ -1,3 +1,4 @@
+import { DNSPreset, SettingsDNSCheck } from "./dns-preset";
 import { MobilePairSettings } from "./mobile-pair-settings";
 import { ArchivedSessions } from "./cli-sessions";
 import { Smartphone } from "lucide-react";
@@ -5,7 +6,7 @@ import { PasswordVaultSettings } from "./password-vault";
 import { KeyRound } from "lucide-react";
 import { InlineSelect } from "./inline-select";
 import { LanguageSettings } from "./language-settings";
-import { clientKeyboard, isRemoteClient, saveClientKeyboard } from "./client-context.mjs";
+import { clientKeyboard, getClientContext, isRemoteClient, saveClientKeyboard } from "./client-context.mjs";
 import { shortcut, usesControl } from "./platform.mjs";
 import React, { useEffect, useMemo, useRef, useState } from "react";
 import {
@@ -327,7 +328,7 @@ export function SettingsPanel({
         </nav>
       </aside>
       <div className="settings-main">
-        <div className={section === "archived-sessions" ? "settings-content settings-content--archives" : section === "account" ? "settings-content settings-content--account" : section === "mobile" ? "settings-content settings-content--remote" : "settings-content"} ref={contentRef}>
+        <div className={section === "archived-sessions" ? "settings-content settings-content--archives" : "settings-content"} ref={contentRef}>
           {section === "appearance" && <AppearanceSettings />}
           {section === "notifications" && <NotificationSettings />}
           {section === "about" && <AboutSettings />}
@@ -450,6 +451,7 @@ export function SettingsPanel({
                         spellCheck="false"
                       />
                     </label>
+                    <DNSPreset draft={draft} update={update} disabled={busy} />
                     <label>
                       {tr("备用加密 DNS（每行一个，最多 4 个）")}
                       <textarea
@@ -460,6 +462,9 @@ export function SettingsPanel({
                         placeholder="https://…/dns-query"
                       />
                     </label>
+                    <DNSPreset fallback draft={draft} update={update} disabled={busy} />
+                    <SettingsDNSCheck key={JSON.stringify([draft.dns_url, draft.dns_fallback_urls, draft.dns_public_fallback, draft.dns_bootstrap_urls, current.proxy_revision])}
+                        draft={draft} disabled={busy} />
                     <label>
                       {tr("节点域名解析（每行一个数字 IP 的 DoH，留空使用默认）")}
                       <textarea
@@ -884,6 +889,7 @@ export function SettingsPanel({
                 {!status.storage_recovery?.required && <EnvironmentCache status={status} onConfirm={onConfirm} />}
                 {(!status.storage_recovery?.required || (status.local_vm_storage && !isRemoteClient())) && (
                   <EnvironmentDeviceReset
+                    key={getClientContext().connection_id}
                     status={status}
                     onConfirm={onConfirm}
                     onOpenProxy={() => setSection("network")}

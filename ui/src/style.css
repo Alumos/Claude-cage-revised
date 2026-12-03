@@ -146,14 +146,17 @@ code, pre, kbd, samp {
 .safety-summary > div {
   flex: 1;
 }
+/* Shield, heading and button share the heading's line: the line is as tall as
+   the button, and the shield sits 2px low because CJK text does too. */
 .safety-summary h3 {
   color: var(--strong);
   font-size: 1.1429rem;
-  margin: 0 0 5px;
+  line-height: 29px;
+  margin: 0;
 }
 .safety-summary p {
   font-size: 0.9286rem;
-  margin: 0;
+  margin: 5px 0 0;
   line-height: 1.6;
 }
 .safety-section-heading {
@@ -922,6 +925,14 @@ button.large {
 }
 .status-spacer {
   flex: 1;
+  min-width: 0;
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 6px;
+}
+.status-spacer > .status-feedback {
+  min-width: 0;
 }
 .status-latency {
   flex-shrink: 0;
@@ -1094,6 +1105,13 @@ button.large {
   color: var(--muted);
   flex: 1;
   max-width: 55%;
+}
+/* Footer buttons sit at the end edge; a note, when present, stays at the start. */
+.modal-footer {
+  justify-content: flex-end;
+}
+.modal-footer .save-note {
+  margin-inline-end: auto;
 }
 .modal-body {
   padding: 22px;
@@ -1611,10 +1629,6 @@ button.large {
   min-width: 0;
 }
 
-.settings-content.settings-content--remote {
-  padding: 40px clamp(16px, 4vw, 64px);
-}
-.remote-link-settings { max-width: 960px; margin-inline: auto; }
 .settings-content .remote-link-settings .section-title { margin-bottom: 32px; }
 .settings-content .remote-link-settings .section-title h3 { font-size: 2rem; }
 .settings-content .remote-link-settings .section-title p { font-size: 1rem; line-height: 1.7; }
@@ -2469,6 +2483,14 @@ svg {
   padding-bottom: 40px;
   animation: surface-enter 220ms var(--ease-out);
 }
+/* The home page, unlike the taller setup and recovery pages, is anchored at
+   the top, where centring would put it. What changes while the environment
+   starts (system picker, errors) grows downwards instead of re-centring the
+   logo and title. */
+.welcome-content:has(> .welcome-status) {
+  align-self: start;
+  margin-top: clamp(0px, 100vh - 535px, 50vh - 195px);
+}
 .welcome-logo {
   display: block;
   width: 64px;
@@ -2489,6 +2511,22 @@ svg {
 }
 .welcome h1:has(+ .welcome-subtitle) {
   margin-bottom: 0;
+}
+.welcome h1:has(+ .welcome-status) {
+  margin-bottom: 14px;
+}
+/* The status line keeps its height whether it shows a state, the steps or
+   nothing. */
+.welcome-status {
+  min-height: calc(0.9286rem * 1.65);
+  margin-bottom: 22px;
+  display: flex;
+  flex-direction: column;
+  justify-content: center;
+}
+.welcome-status > .welcome-subtitle,
+.welcome-status > .onboarding-steps {
+  margin: 0;
 }
 .welcome-subtitle {
   font-size: 0.9286rem;
@@ -3106,6 +3144,10 @@ svg {
   color: var(--strong);
   font-weight: 560;
   font-size: 1rem;
+  /* One line: the button beside it changes width while the environment starts. */
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }
 .environment-summary small {
   color: var(--muted);
@@ -3346,7 +3388,7 @@ svg {
 }
 
 .audio-controls { position: relative; display: flex; align-items: center; flex-shrink: 0; }
-.status-bar .audio-controls > button:last-child { border: 0; padding: 0; }
+.status-bar .audio-controls > button { border: 0; padding: 0; }
 .mic-indicator {
   display: inline-flex; align-items: center; gap: 4px; flex-shrink: 0;
   height: 22px; padding: 0 5px; border-radius: var(--radius-sm);
@@ -3365,7 +3407,7 @@ svg {
   .mic-dot { animation: none; }
 }
 .audio-volume-panel {
-  position: absolute; bottom: calc(100% + 6px); left: 50%; transform: translateX(-50%); z-index: 20;
+  position: absolute; bottom: 100%; left: 50%; transform: translateX(-50%); z-index: 20;
   display: flex; justify-content: center; padding: 12px 10px;
   border: 1px solid var(--line); border-radius: var(--radius-md); background: var(--paper);
   box-shadow: var(--shadow-md);
@@ -3407,7 +3449,7 @@ svg {
 /* The paired headers keep the same physical left/right order as the browser view. */
 html[dir="rtl"] .browser-headers:has(.browser-header-cell + .browser-header-cell) { direction: ltr; }
 html[dir="rtl"] .browser-header-cell { direction: rtl; }
-.browser-lane.vertical-browser {
+.browser-lane.vertical-browser:not([hidden]) {
   display: grid;
   grid-template-columns: min(200px, 32%) minmax(0, 1fr);
   grid-template-rows: auto minmax(0, 1fr);

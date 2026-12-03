@@ -168,6 +168,7 @@ jobs:
             node scripts/check-repository-files.mjs
             node scripts/check-script-syntax.mjs
             node scripts/check-version.mjs
+            node scripts/check-native-actions.mjs
             node scripts/check-fork-customizations.mjs
             node --test scripts/build-meowx-core.test.mjs scripts/proxy-core.test.mjs scripts/merge-locales.test.mjs scripts/check-fork-customizations.test.mjs ui/src/interface-language.test.mjs ui/src/debian-mirrors.test.mjs
           } >"$guardrail_log" 2>&1; then

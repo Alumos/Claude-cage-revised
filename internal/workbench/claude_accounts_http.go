@@ -212,13 +212,16 @@ func (s *Server) cancelClaudeDraft(id string) (claudeAccountList, error) {
 		switch strings.TrimSpace(string(state)) {
 		case "inactive", "failed":
 		default:
+			if a.BrowserProfile {
+				return list, errors.New("请先关闭账号浏览器和 Desktop。")
+			}
 			return list, errors.New("请先关闭该账号的 Desktop，再撤销添加")
 		}
 	}
 	if a.DesktopInstanceID != "" {
 		delete(list.DesktopLabels, a.DesktopInstanceID)
 	}
-	guestID := a.guestID()
+	guestID, node := a.guestID(), a.ProxyNodeID
 	list.Accounts = slices.DeleteFunc(list.Accounts, func(a claudeAccount) bool { return a.ID == id })
 	if list.desktopCount() == 0 {
 		list.DefaultDesktopRemoved = false
@@ -227,6 +230,9 @@ func (s *Server) cancelClaudeDraft(id string) (claudeAccountList, error) {
 	if err == nil {
 		delete(m.attempted, id)
 		discard = guestID
+		if node != "" {
+			s.stopAccountNetworkLink(id)
+		}
 	}
 	return list, err
 }
@@ -313,21 +319,14 @@ func (s *Server) deleteClaudeAccount(ctx context.Context, id string) (claudeAcco
 	if s.accountDesktopsSupported() && s.vmRunning() {
 		checkCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
 		defer cancel()
-		desktopID := a.DesktopInstanceID
-		if desktopID == "" {
-			desktopID = a.ID
-		}
-		unit := "desktop-" + desktopID + ".service"
-		if desktopID == "default" {
-			unit = "cage-claude-desktop.service"
-		}
-		state, err := s.guest(checkCtx, "systemctl show --property=ActiveState --value "+unit)
+		stopped, err := s.accountDesktopsStopped(checkCtx, &list, a)
 		if err != nil {
 			return list, errors.New("无法确认 Desktop 已关闭，请重新连接环境后再删除账号")
 		}
-		switch strings.TrimSpace(string(state)) {
-		case "inactive", "failed":
-		default:
+		if !stopped {
+			if a.BrowserProfile {
+				return list, errors.New("请先关闭账号浏览器和 Desktop。")
+			}
 			return list, errors.New("请先关闭该账号的 Desktop，再删除账号")
 		}
 		if a.ProxyNodeID != "" {
@@ -337,6 +336,9 @@ func (s *Server) deleteClaudeAccount(ctx context.Context, id string) (claudeAcco
 		}
 	}
 	removed := *a
+	if list.RestoredDefault != nil && list.RestoredDefault.AccountID == id {
+		list.RestoredDefault.AccountID = ""
+	}
 	list.Accounts = slices.DeleteFunc(list.Accounts, func(item claudeAccount) bool { return item.ID == id })
 	if removed.Email != "" {
 		list.dismissDefault(claudeIdentityHash(removed.Email, removed.Organization))
@@ -634,6 +636,18 @@ func (s *Server) runClaudeRefresh(parent context.Context, id, guestID string, ca
 					}
 					s.op.Unlock()
 				}
+			}
+		} else if a := list.find(id); a != nil && a.BrowserProfile {
+			err = list.observe(id, reading, time.Now())
+			switch a.Status {
+			case "ready":
+				a.CodeUnlinked = false
+				list.undismissDefault(reading.subject())
+				if finished {
+					notice = "已将此浏览器配置绑定到 Claude 账号"
+				}
+			case "duplicate", "changed":
+				notice = errAccountBrowserIdentity.Error()
 			}
 		} else if a := list.find(id); a != nil && reading.subject() != "" && (a.CodeUnlinked || a.Email != "" && claudeIdentityHash(a.Email, a.Organization) != reading.subject()) {
 			_, err = s.archiveCodeReading(ctx, &list, guestID, reading)

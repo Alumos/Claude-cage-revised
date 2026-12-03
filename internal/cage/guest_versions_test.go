@@ -86,6 +86,16 @@ printf applied > "$MANIFEST_DIR/applied"
 	}
 }
 
+// skipGuestScriptOnWindows skips a test that runs a guest shell or Python
+// script on the host: the script runs only in the Linux guest, and the Linux
+// and macOS jobs run these tests. Git Bash on Windows lacks the guest's tools.
+func skipGuestScriptOnWindows(t *testing.T) {
+	t.Helper()
+	if runtime.GOOS == "windows" {
+		t.Skip("the script runs only in the Linux guest")
+	}
+}
+
 func runGuestManifestStart(t *testing.T, dir, body, initial string, failPublish bool) ([]byte, error) {
 	t.Helper()
 	python := "python3"
@@ -134,6 +144,7 @@ exec(sys.stdin.read())
 }
 
 func TestToolDownloadWithRealCurlAndTLS(t *testing.T) {
+	skipGuestScriptOnWindows(t)
 	if _, err := exec.LookPath("curl"); err != nil {
 		t.Skip("curl unavailable")
 	}
@@ -184,6 +195,7 @@ cage_download_tool "$DOWNLOAD_URL" "$DOWNLOAD_HASH" "$HOME/package"`)
 }
 
 func TestToolDownloadIdleTimeoutAndManualResume(t *testing.T) {
+	skipGuestScriptOnWindows(t)
 	for _, tool := range []string{"curl", "python3", "bash", "shasum"} {
 		if _, err := exec.LookPath(tool); err != nil {
 			t.Skip(tool + " unavailable")
@@ -298,6 +310,7 @@ func TestToolDownloadIdleTimeoutAndManualResume(t *testing.T) {
 }
 
 func TestClaudeNativeCacheUsesGuestArchitectureAndIntegrity(t *testing.T) {
+	skipGuestScriptOnWindows(t)
 	if _, err := exec.LookPath("jq"); err != nil {
 		t.Skip("jq unavailable")
 	}
@@ -310,9 +323,10 @@ func TestClaudeNativeCacheUsesGuestArchitectureAndIntegrity(t *testing.T) {
 				packageName = "claude-code-linux-x64"
 			}
 			commands := map[string]string{
-				"dpkg":   "#!/bin/sh\nif [ \"$1\" = --print-architecture ]; then echo \"$TEST_ARCH\"; else exit 1; fi\n",
-				"claude": "#!/bin/sh\necho 1.0.0\n",
-				"flock":  "#!/bin/sh\nexit 0\n",
+				"dpkg":       "#!/bin/sh\nif [ \"$1\" = --print-architecture ]; then echo \"$TEST_ARCH\"; else exit 1; fi\n",
+				"claude":     "#!/bin/sh\necho 1.0.0\n",
+				"npm-claude": "#!/bin/sh\necho '9.8.7 (Claude Code)'\n",
+				"flock":      "#!/bin/sh\nexit 0\n",
 				"curl": `#!/bin/sh
 for arg in "$@"; do [ "$arg" != --head ] || exit 0; done
 while [ "$#" -gt 0 ]; do
@@ -347,6 +361,7 @@ install)
   test -f "$HOME/cached" || exit 94
   test "$3" = --prefix && test "$4" = "$HOME/.local" && test "$5" = --global || exit 97
   test "$6" = '@anthropic-ai/claude-code@9.8.7' || exit 97
+  mkdir -p "$4/bin" && cp "$HOME/npm-claude" "$4/bin/claude" || exit 98
   printf installed > "$HOME/installed";;
 prefix)
   test "$2" = --global || exit 99
@@ -391,6 +406,18 @@ esac
 			if got, err := os.ReadFile(filepath.Join(dir, "sources")); err != nil || string(got) != want {
 				t.Fatalf("sources: %q, want %q (%v)", got, want, err)
 			}
+			t.Run("npm成功但CLI不可用", func(t *testing.T) {
+				const diagnostic = "claude native binary not installed"
+				stub := "#!/bin/sh\necho '" + diagnostic + "' >&2\nexit 1\n"
+				if err := os.WriteFile(filepath.Join(dir, "npm-claude"), []byte(stub), 0755); err != nil {
+					t.Fatal(err)
+				}
+				reinstall := exec.Command("bash", "-c", prelude+"cage_install_tool claude")
+				reinstall.Env = cmd.Env
+				if out, err := reinstall.CombinedOutput(); err == nil || !strings.Contains(string(out), diagnostic) {
+					t.Fatalf("安装应返回失败并保留 CLI 报错，实际结果：%v\n%s", err, out)
+				}
+			})
 			if arch == "amd64" {
 				if err := os.WriteFile(cpuinfo, []byte("flags\t: sse2 sse4a popcnt\n"), 0600); err != nil {
 					t.Fatal(err)
@@ -406,6 +433,7 @@ esac
 }
 
 func TestClaudeLatestResolutionPreservesNewerInstallAndRejectsBadMetadata(t *testing.T) {
+	skipGuestScriptOnWindows(t)
 	if _, err := exec.LookPath("jq"); err != nil {
 		t.Skip("jq unavailable")
 	}
@@ -444,6 +472,7 @@ cage_install_tool claude`)
 }
 
 func TestClaudeToolsUpdateRepairsExistingNPMPrefixWithoutReinstalling(t *testing.T) {
+	skipGuestScriptOnWindows(t)
 	if _, err := exec.LookPath("jq"); err != nil {
 		t.Skip("jq unavailable")
 	}
@@ -503,6 +532,7 @@ fi
 }
 
 func TestGeneratedGuestScriptsParseAsBash(t *testing.T) {
+	skipGuestScriptOnWindows(t)
 	for name, script := range map[string]string{"start": DefaultConfig().StartScript(), "tools": ToolsUpdateScript(), "first-install-functions": ToolInstallPrelude()} {
 		t.Run(name, func(t *testing.T) {
 			cmd := exec.Command("bash", "-n")
@@ -515,6 +545,7 @@ func TestGeneratedGuestScriptsParseAsBash(t *testing.T) {
 }
 
 func TestChromiumPrefetchFallsBackButPropagatesCancellation(t *testing.T) {
+	skipGuestScriptOnWindows(t)
 	for _, status := range []int{1, 143} {
 		cmd := exec.Command("bash", "-c", fmt.Sprintf("set -e\nsudo() { cat >/dev/null; return %d; }\n", status)+ToolInstallPrelude()+"cage_cache_chromium --only-upgrade chromium\necho normal-apt")
 		out, err := cmd.CombinedOutput()
@@ -526,6 +557,7 @@ func TestChromiumPrefetchFallsBackButPropagatesCancellation(t *testing.T) {
 }
 
 func TestPinnedToolInstallerRejectsWrongHashBeforeInstalling(t *testing.T) {
+	skipGuestScriptOnWindows(t)
 	dir := t.TempDir()
 	commands := map[string]string{
 		"flock":       "#!/bin/sh\nexit 0\n",
@@ -553,6 +585,7 @@ func TestPinnedToolInstallerRejectsWrongHashBeforeInstalling(t *testing.T) {
 }
 
 func TestPinnedToolVersionIgnoresFirstRunNotices(t *testing.T) {
+	skipGuestScriptOnWindows(t)
 	for _, version := range []string{"4.144.0", "v4.144.1", "4.144.0-rc.1"} {
 		t.Run(version, func(t *testing.T) {
 			dir := t.TempDir()
@@ -577,6 +610,7 @@ func TestPinnedToolVersionIgnoresFirstRunNotices(t *testing.T) {
 }
 
 func TestToolDownloadKeepsPartialAndResumes(t *testing.T) {
+	skipGuestScriptOnWindows(t)
 	dir := t.TempDir()
 	commands := map[string]string{
 		"sleep": "#!/bin/sh\nexit 0\n",

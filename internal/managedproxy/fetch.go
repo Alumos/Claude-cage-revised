@@ -112,8 +112,16 @@ func publicIP(ip netip.Addr) bool {
 
 // BootstrapDNSURLs is shared by host downloads and the core's node resolver.
 // Numeric HTTPS endpoints need neither the host resolver nor a working proxy.
+// Callers query the list together and keep the first usable answer, so one
+// discarded address does not block the others. The first three still answer
+// on networks that discard 1.1.1.1 and, on some of those networks, 223.5.5.5.
 func BootstrapDNSURLs() []string {
-	return []string{"https://1.1.1.1/dns-query", "https://223.5.5.5/dns-query"}
+	return []string{
+		"https://223.5.5.5/dns-query",
+		"https://223.6.6.6/dns-query",
+		"https://1.12.12.12/dns-query",
+		"https://1.1.1.1/dns-query",
+	}
 }
 
 func resolveInfrastructureWith(ctx context.Context, host string, client *http.Client, servers []string) (netip.Addr, error) {
